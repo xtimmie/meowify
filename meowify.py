@@ -16945,6 +16945,8 @@ body.design-glassy .lye .lye-top{background:transparent}
 :is(.song-row,.song-row-mobile).drag-drop{position:relative;z-index:5;scale:1;box-shadow:none;backdrop-filter:blur(0px) saturate(1);-webkit-backdrop-filter:blur(0px) saturate(1);transition:translate .16s var(--ease-out),scale .16s var(--ease-out),box-shadow .16s var(--ease-out),background-color .16s var(--ease-out),backdrop-filter .16s var(--ease-out),-webkit-backdrop-filter .16s var(--ease-out),opacity .16s,border-radius .2s var(--ease-out)!important}
 body.design-glassy :is(.song-row,.song-row-mobile).drag-lifted{background:color-mix(in oklch,var(--color-surface-container-highest) calc(42% * var(--glass-a,1)),transparent)!important;backdrop-filter:blur(calc(16px * var(--glass-b,1))) saturate(1.6);-webkit-backdrop-filter:blur(calc(16px * var(--glass-b,1))) saturate(1.6);box-shadow:0 8px 32px rgba(0,0,0,.28),0 0 0 1px var(--glass-border-hi) inset}
 body.design-glassy :is(.song-row,.song-row-mobile).drag-lifted.drag-follow{box-shadow:0 0 0 1px var(--glass-border-hi) inset}
+@keyframes meowRowIn{from{opacity:0;transform:translateY(-10px) scale(.985)}to{opacity:1;transform:none}}
+.song-row.row-enter,.song-row-mobile.row-enter{animation:meowRowIn .38s cubic-bezier(.2,.9,.3,1.1) backwards}
 .song-row{
   display:grid;
   grid-template-columns:var(--song-table-tpl);
@@ -24819,13 +24821,22 @@ function renderLibrary(){
   const _newIds = songs.map(s => s.id).join(',');
   const _oldIds = S._lastLibIds || '';
   const _sameOrder = _newIds === _oldIds && _calcListCompact('library') === !!S._lastLibCompact;
+  const _dKey = getViewCols('library').join(',') + '|' + (_calcListCompact('library') ? 1 : 0) + '|' + S.libSort + S.libSortDir + '|' + S.libSearch.trim();
 
   if (songs.length > 60) {
     // vlist path
-    if (S._vlist && _sameOrder && _existingVlist) {
+    let _dOk = !!(S._vlist && _existingVlist && !_sameOrder && S._lastLibArr && S._lastLibKey === _dKey);
+    if (_dOk) {
+      const _oldSet = new Set(S._lastLibArr), _newSet = new Set(songs.map(s => s.id));
+      const _ka = S._lastLibArr.filter(id => _newSet.has(id)), _kb = songs.map(s => s.id).filter(id => _oldSet.has(id));
+      _dOk = _ka.length === _kb.length && _ka.every((id, k) => id === _kb[k]);
+    }
+    if (_dOk) {
+      S._vlist.applyDiff(songs, {...S._vlist.opts, view: 'library'});
+    } else if (S._vlist && _sameOrder && _existingVlist) {
       const _cols = getViewCols('library');
       S._vlist.opts = {...S._vlist.opts, cols: _cols, template: buildGridTemplate(_cols)};
-      S._vlist.updateData(songs, {cols: _cols, template: buildGridTemplate(_cols), view: 'library'});
+      S._vlist.softUpdate(songs, {cols: _cols, template: buildGridTemplate(_cols), view: 'library'});
       // rebuild header in case cols changed (hide/show)
       const _hdr = document.querySelector('#vc .song-table .list-header');
       if (_hdr) _hdr.innerHTML = buildHeaderCells(_cols);
@@ -24875,6 +24886,8 @@ function renderLibrary(){
     }
   }
   S._lastLibIds = _newIds;
+  S._lastLibArr = songs.map(s => s.id);
+  S._lastLibKey = _dKey;
   _precoverSongs(songs);
   updateHighlights();
   applyDownloadWipes();
@@ -34094,6 +34107,14 @@ function _showUndoToast(desc, wasUndo) {
 // ===============================================
 // BULK SELECT
 // ===============================================
+function _reindexRow(el, i) {
+  el.dataset.idx = i;
+  el.dataset.num = i + 1;
+  const n = el.querySelector('.snum-num');
+  if (n && n.textContent) n.textContent = i + 1;
+  const btn = el.querySelector('.snum-play');
+  if (btn && !el.classList.contains('playing')) btn.onclick = (e) => { e.stopPropagation(); playFromList(S.viewSongs, i); };
+}
 class VirtualList {
   static _rhCache = {};
   static _rhKey() { return [isMobile() ? 'm' : 'd', typeof _zoom === 'number' ? _zoom : 1, window.devicePixelRatio || 1].join('|'); }
@@ -34456,6 +34477,16 @@ class VirtualList {
     }
 
     if (this._drag) { const _t = this._top(i); if (_t > -1000) this._numAt(row, _t); }
+    if (this._enterIds && this._enterIds.has(row.dataset.id)) {
+      this._enterIds.delete(row.dataset.id);
+      row.style.animationDelay = Math.min(this._enterN++, 8) * 35 + 'ms';
+      row.classList.add('row-enter');
+      row.addEventListener('animationend', function _ae(e) {
+        if (e.target !== row) return;
+        row.classList.remove('row-enter');
+        row.removeEventListener('animationend', _ae);
+      });
+    }
     this._inner.appendChild(row);
     this._nodes.set(i, row);
     if (row.dataset.id) _regAdd(row.dataset.id, row);
@@ -34573,6 +34604,72 @@ class VirtualList {
     this._rendered = {start: -1, end: -1};
     this._nodes.forEach(el => el.remove());
     this._nodes.clear();
+    this._render();
+  }
+
+  softUpdate(songs, opts) {
+    this.songs = songs;
+    if (opts) this.opts = opts;
+    S.viewSongs = [...songs];
+    _rebuildViewIdx();
+    const table = this.container.closest('.song-table');
+    if (table && this.opts.cols) table.setAttribute('style', _tableStyle(this.opts.cols));
+    if (!this._probed) return;
+    for (const i of [...this._nodes.keys()]) this.refreshRow(i);
+  }
+
+  applyDiff(songs, opts) {
+    const old = this.songs;
+    const idxOf = new Map();
+    for (let i = 0; i < songs.length; i++) idxOf.set(songs[i].id, i);
+    const oldIds = new Set();
+    for (const s of old) oldIds.add(s.id);
+    const sc = this._scroller;
+    const relTop = sc.scrollTop - this._scrollerOffset;
+    const atTop = relTop < this.ROW_H * 0.5;
+    let delta = 0;
+    if (this._probed && !atTop) {
+      let a = Math.max(0, Math.min(old.length - 1, Math.floor(this._idxAt(relTop))));
+      while (a < old.length && !idxOf.has(old[a].id)) a++;
+      if (a < old.length) delta = this._base(idxOf.get(old[a].id)) - this._base(a);
+    }
+    this.songs = songs;
+    if (opts) this.opts = opts;
+    S.viewSongs = [...songs];
+    _rebuildViewIdx();
+    this._inner.style.height = (songs.length * this.ROW_H + this._extraBottom) + 'px';
+    if (!this._probed) return;
+    const instant = delta !== 0;
+    const next = new Map();
+    const gone = [];
+    for (const [i, el] of this._nodes) {
+      const ni = idxOf.get(el.dataset.id);
+      if (ni === undefined) { _regDel(el.dataset.id, el); gone.push(el); continue; }
+      next.set(ni, el);
+      if (ni !== i) {
+        _reindexRow(el, ni);
+        el.style.transition = instant ? '' : 'top .32s cubic-bezier(.2,0,0,1)';
+        el.style.top = this._top(ni) + 'px';
+      }
+    }
+    this._nodes = next;
+    this._enterIds = new Set();
+    for (const s of songs) if (!oldIds.has(s.id)) this._enterIds.add(s.id);
+    this._enterN = 0;
+    clearTimeout(this._enterT);
+    this._enterT = setTimeout(() => {
+      this._enterIds = null;
+      for (const el of this._nodes.values()) el.style.transition = '';
+    }, 700);
+    for (const el of gone) {
+      if (instant) { el.remove(); continue; }
+      el.style.pointerEvents = 'none';
+      el.style.transition = 'opacity .18s, transform .18s';
+      requestAnimationFrame(() => { el.style.opacity = '0'; el.style.transform = 'translateX(-14px)'; });
+      setTimeout(() => el.remove(), 220);
+    }
+    if (delta) sc.scrollTo({top: sc.scrollTop + delta, behavior: 'instant'});
+    this._rendered = {start: -1, end: -1};
     this._render();
   }
 
