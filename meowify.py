@@ -24833,6 +24833,7 @@ function renderLibrary(){
     }
     if (_dOk) {
       S._vlist.applyDiff(songs, {...S._vlist.opts, view: 'library'});
+      const _fc = getViewCols('library'); _fitColsToWidth(_fc, _getAvailableTableW()); applyColVars(_fc);
     } else if (S._vlist && _sameOrder && _existingVlist) {
       const _cols = getViewCols('library');
       S._vlist.opts = {...S._vlist.opts, cols: _cols, template: buildGridTemplate(_cols)};
@@ -34613,7 +34614,7 @@ class VirtualList {
     S.viewSongs = [...songs];
     _rebuildViewIdx();
     const table = this.container.closest('.song-table');
-    if (table && this.opts.cols) table.setAttribute('style', _tableStyle(this.opts.cols));
+    if (table && this.opts.cols) { _fitColsToWidth(this.opts.cols, _getAvailableTableW()); applyColVars(this.opts.cols, table); }
     if (!this._probed) return;
     for (const i of [...this._nodes.keys()]) this.refreshRow(i);
   }
@@ -40525,7 +40526,7 @@ async function loadData() {
     if (cfg.cover_art_hue_sync && _prevCfg.theme_hue != null) cfg.theme_hue = _prevCfg.theme_hue;
     const _chg = k => _prevCfg[k] !== cfg[k];
     _coverColorCache.clear(); // enrich/sync can replace covers, dont keep stale colors
-    if(cfg.colWidths){if(!S.colWidths)S.colWidths={};Object.assign(S.colWidths,cfg.colWidths);}
+    if(cfg.colWidths){if(!S.colWidths)S.colWidths={};const _cws=JSON.stringify(cfg.colWidths);if(_cws!==S._cwSaved){S._cwSaved=_cws;Object.assign(S.colWidths,cfg.colWidths);}}
     if(cfg.hiddenCols){S.hiddenCols={};for(const[v,arr]of Object.entries(cfg.hiddenCols))S.hiddenCols[v]=new Set(arr);}
     S.gapless = !!cfg.gapless;
     document.getElementById('glbl').classList.toggle('on', S.gapless);
