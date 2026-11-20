@@ -3050,10 +3050,10 @@ def _genius_refresh_meta(sid):
     if not sd:
         return
     try:
-        skip = bool(json.loads(gr[3] or '{}').get('skip_title'))
+        _o = json.loads(gr[3] or '{}')
     except Exception:
-        skip = False
-    _store_song_genius(sid, sd, gr[1], bool(gr[2]), skip)
+        _o = {}
+    _store_song_genius(sid, sd, gr[1], bool(gr[2]), bool(_o.get('skip_title')), bool(_o.get('no_album')))
     resolve_song(sid, sync_artists=False)
 
 def _lrclib_fetch(artist, title, duration, is_video=False):
@@ -4143,7 +4143,7 @@ def _write_song_tags(sid):
     ok = write_meta(r[0], r[1] or '', r[2] or '', r[3] or '', r[4] or 0, release_date=r[5] or '')
     return 'written' if ok is True else 'failed'
 
-def _store_song_genius(sid, song_data, confidence=None, confirmed=False, skip_title=False):
+def _store_song_genius(sid, song_data, confidence=None, confirmed=False, skip_title=False, no_album=False):
     keep = {k: song_data[k] for k in _GENIUS_KEEP if k in song_data}
     with db() as c:
         c.execute(
@@ -4154,7 +4154,7 @@ def _store_song_genius(sid, song_data, confidence=None, confirmed=False, skip_ti
             "   THEN MAX(song_genius.confirmed, excluded.confirmed) ELSE excluded.confirmed END,"
             " opts=excluded.opts, data=excluded.data, fetched_at=excluded.fetched_at",
             (sid, str(song_data.get('id', '')), confidence, 1 if confirmed else 0,
-             json.dumps({'skip_title': bool(skip_title)}), json.dumps(keep), int(time.time())))
+             json.dumps({'skip_title': bool(skip_title), **({'no_album': True} if no_album else {})}), json.dumps(keep), int(time.time())))
 
 _CREDIT_ROLE_ALIASES = {
     'Producer':           ('producer', 'producedby', 'prod', 'production'),
@@ -4196,7 +4196,7 @@ def _genius_view(data, opts):
     if feat or 'featured_artists' in data:
         out['featuring'] = feat
     alb = ((data.get('album') or {}).get('name') or '').strip()
-    if alb:
+    if alb and not (opts or {}).get('no_album'):
         out['album'] = alb
     rdc = data.get('release_date_components') or {}
     try:
@@ -14339,16 +14339,26 @@ def api_album_detail(aid):
     if not row: return jsonify({'error':'not found'}), 404
     return jsonify(_disp_rows([dict(row)], 'artist')[0])
 
-@app.route('/api/songs/<sid>/unlink-album', methods=['POST'])
-def api_song_unlink_album(sid):
-    """Detach a song from its album. Emits song_unlink_album sync action so peers clean up too."""
+def _song_remove_album(sid):
+    """detach a song from its album for good. None = song not found, False = there was no album link to drop, True = unlinked.
+    the album text of the source and genius layers is blanked either way, otherwise a later resolve_song would fill it back in"""
     with db() as c:
         row = c.execute("SELECT sync_id, album_id FROM songs WHERE id=?", (sid,)).fetchone()
         if not row:
-            return jsonify({'error': 'not found'}), 404
+            return None
         sync_id, album_id = row[0], row[1]
+        c.execute("UPDATE song_source SET album=NULL, updated_at=? WHERE song_id=?", (int(time.time()), sid))
+        gr = c.execute("SELECT opts FROM song_genius WHERE song_id=?", (sid,)).fetchone()
+        if gr:
+            try:
+                o = json.loads(gr[0] or '{}')
+            except Exception:
+                o = {}
+            o['no_album'] = True
+            c.execute("UPDATE song_genius SET opts=? WHERE song_id=?", (json.dumps(o), sid))
         if not album_id:
-            return jsonify({'ok': True, 'noop': True})
+            c.execute("UPDATE songs SET album=NULL WHERE id=? AND album IS NOT NULL", (sid,))
+            return False
         c.execute("UPDATE songs SET album_id=NULL, album=NULL, modified_at=? WHERE id=?",
                   (int(time.time()), sid))
         c.execute("DELETE FROM album_tracks WHERE song_id=?", (sid,))
@@ -14362,6 +14372,16 @@ def api_song_unlink_album(sid):
             c.execute("DELETE FROM album_tracks WHERE album_id=?", (album_id,))
             c.execute("DELETE FROM albums WHERE id=?", (album_id,))
             _record_sync_action('album_delete', album_id, conn=c)
+    return True
+
+@app.route('/api/songs/<sid>/unlink-album', methods=['POST'])
+def api_song_unlink_album(sid):
+    """Detach a song from its album. Emits song_unlink_album sync action so peers clean up too."""
+    r = _song_remove_album(sid)
+    if r is None:
+        return jsonify({'error': 'not found'}), 404
+    if r is False:
+        return jsonify({'ok': True, 'noop': True})
     return jsonify({'ok': True})
 
 @app.route('/api/songs/<sid>/set-album', methods=['POST'])
@@ -15291,17 +15311,66 @@ def api_song_genius_link(sid):
         return jsonify({'error': str(e)[:200]}), 500
     return jsonify({'ok': True, 'genius_song_id': gid})
 
+def _genius_cover_file(gd):
+    """file name write_cover gives the art genius serves for this song (covers are named by content hash), None when it cant be fetched"""
+    import hashlib as _hl
+    url = (gd or {}).get('song_art_image_url') or (gd or {}).get('header_image_thumbnail_url')
+    if not url:
+        return None
+    try:
+        with _urllib_request.urlopen(url, timeout=10) as r:
+            return _hl.md5(r.read()).hexdigest() + '.jpg'
+    except Exception:
+        return None
+
 @app.route('/api/songs/<sid>/genius-link', methods=['DELETE'])
 def api_song_genius_unlink(sid):
-    """drop the genius layer: display values fall back to manual edits / source, credits are rebuilt without genius.
-    album links and covers genius already wrote stay as they are"""
+    """drop everything genius added to the song: the genius layer (names, credits, release date), the album it linked,
+    the cover it set (back to the original) and the music video it found. a cover or video the user set by hand stays,
+    an album that is not the one genius gave stays"""
     with db() as c:
-        if not c.execute("SELECT 1 FROM songs WHERE id=?", (sid,)).fetchone():
+        row = c.execute("SELECT cover_path, cover_orig, mv_video_id, mv_url, album_id FROM songs WHERE id=?", (sid,)).fetchone()
+        if not row:
             return jsonify({'error': 'not found'}), 404
+        g = c.execute("SELECT data FROM song_genius WHERE song_id=?", (sid,)).fetchone()
+        alb = c.execute("SELECT title, genius_id FROM albums WHERE id=?", (row[4],)).fetchone() if row[4] else None
+    try:
+        gd = json.loads(g[0]) if g and g[0] else {}
+    except Exception:
+        gd = {}
+    # album: only when it is the album genius gave (same genius id or same title)
+    gal = gd.get('album') or {}
+    if alb and gal and ((gal.get('id') and str(alb[1] or '') == str(gal['id']))
+                        or (gal.get('name') and _album_canonical(alb[0]) == _album_canonical(gal['name']))):
+        _song_remove_album(sid)
+    # cover: only when the current one is byte for byte the genius art and an original exists to go back to
+    old_cover = None
+    if row[0] and row[1] and Path(row[0]).name != row[1]:
+        orig = cdir() / row[1]
+        if orig.is_file() and Path(row[0]).name == _genius_cover_file(gd):
+            with db() as c:
+                c.execute("UPDATE songs SET cover_path=?, modified_at=? WHERE id=?", (str(orig), int(time.time()), sid))
+            old_cover = row[0]
+    # music video: only when it is the video genius lists
+    gvid = None
+    for m in (gd.get('media') or []):
+        if (m.get('provider') or '').lower() == 'youtube':
+            gvid = _yt_id_from_url(m.get('url') or '')
+            if gvid:
+                break
+    if gvid and gvid == _mv_row_vid(row[3], row[2]):
+        with db() as c:
+            c.execute("UPDATE songs SET mv_url=NULL, mv_video_id=NULL, mv_offset=NULL, modified_at=? WHERE id=?", (int(time.time()), sid))
+        _mv_invalidate(sid)
+    with db() as c:
         c.execute("DELETE FROM song_genius WHERE song_id=?", (sid,))
         c.execute("UPDATE songs SET genius_id=NULL, modified_at=? WHERE id=?", (int(time.time()), sid))
     resolve_song(sid, sync_artists=True)
     _rebuild_song_credits(sid, {})
+    if old_cover:
+        _safe_remove_cover(old_cover, sid)
+    if CFG.get('write_tags_on_edit', True):
+        _write_song_tags(sid)
     return jsonify({'ok': True})
 
 @app.route('/api/songs/<sid>/cover-upload', methods=['POST'])
@@ -30607,6 +30676,7 @@ async function _sdRenderEdit(sid, song) {
           ${albumThumb ? `<img src="${esc(albumThumb)}" alt="" onerror="this.style.display='none'" style="width:46px;height:46px;border-radius:var(--radius-sm);object-fit:cover;flex-shrink:0">` : ''}
           <span id="edit-album-name" style="flex:1;min-width:0;font:var(--type-body-medium);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(albumName)}</span>
           <button type="button" class="btn btn-out mu-ripple" style="flex-shrink:0;padding:6px 16px" onclick="_sdStash('${sid}');pickAlbumForSong('${sid}')">change</button>
+          <button type="button" class="btn btn-out mu-ripple" style="flex-shrink:0;padding:6px 16px" onclick="_sdRemoveAlbum('${sid}')">remove</button>
         </div>
       </div>
       ${blk('credits', f('credits', 'credits', `<div id="sd-credits" style="display:flex;flex-direction:column;gap:6px">${credits.map(c => _sdCreditRowHtml(c.role, c.names)).join('')}</div>
@@ -30625,7 +30695,7 @@ async function _sdRenderEdit(sid, song) {
         <div style="display:flex;gap:6px"><input class="inp" id="sd-genius-url" placeholder="paste a genius.com song link" style="flex:1;min-width:0" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();_sdGeniusLink('${sid}')}"><button type="button" class="btn btn-out mu-ripple" onclick="_sdGeniusLink('${sid}')">link</button></div>
         <div style="display:flex;gap:6px"><button type="button" class="btn btn-out mu-ripple" style="padding:3px 10px;font-size:12px" onclick="showGeniusFix('${sid}')">search genius</button>${g ? `<button type="button" class="btn btn-out mu-ripple" style="padding:3px 10px;font-size:12px" onclick="_sdGeniusUnlink('${sid}')">unlink</button>` : ''}</div>
         <span id="sd-genius-msg" style="${_SD_LBL}"></span>
-        ${hint('linking or unlinking applies right away and rewrites names, album info and credits from genius. unsaved edits here are kept')}</div>`)}
+        ${hint('linking or unlinking applies right away and rewrites names, album info and credits from genius. unlinking also removes the album, cover and music video genius added (ones you set yourself stay). unsaved edits here are kept')}</div>`)}
       ${blk('plays', f('play_offset', 'extra plays', `<input class="inp" id="sd-play-offset" type="number" min="0" step="1" value="${po}" style="max-width:140px">${hint(real + ' real plays + this. not added to play history, stats pages keep counting real plays only')}`, po > 0 && 'clear'))}
       ${blk('loud', f('loudness', 'loudness override (LUFS)', `<input class="inp" id="sd-loud" type="number" step="0.1" min="-70" max="0" value="${lu == null ? '' : esc(String(lu))}" placeholder="${song.loudness_auto != null ? Number(song.loudness_auto).toFixed(1) : 'auto'}" style="max-width:140px">${hint('auto measured: ' + _sdLoud(song.loudness_auto) + '. empty = use the automatic value')}`, lu != null && 'reset to auto'))}
       <div id="sd-chips" style="display:${opts.some(o => !o.filled) ? 'flex' : 'none'};flex-wrap:wrap;gap:6px;align-items:center"><span style="${_SD_LBL}">add</span>${opts.filter(o => !o.filled).map(o => `<button type="button" class="btn btn-out mu-ripple" data-chip="${o.k}" style="padding:3px 10px;font-size:12px" onclick="_sdShowOpt('${o.k}',true)">+ ${o.label}</button>`).join('')}</div>
@@ -30713,6 +30783,14 @@ async function _sdGeniusUnlink(sid) {
   if (res && res.ok) { await loadData(); await editSong(sid); return; }
   _sdDraft = null;
   if (msg) msg.textContent = (res && res.error) || 'could not unlink';
+}
+// remove album: same pending unlink as ticking single, applied when the editor is saved
+function _sdRemoveAlbum(sid) {
+  const song = S.library.find(s => s.id === sid);
+  if (song) delete song._pendingAlbumId;
+  const cb = document.getElementById('edit-song-single');
+  if (cb && !cb.disabled) cb.checked = true;
+  toggleSingleMode(sid, true);
 }
 // previous details modal, unused now, safe to delete
 async function _showSongDetailsOld(sid){
@@ -37820,7 +37898,7 @@ function onSpPlSelect(val) {
   function play() {
     cancelAnimationFrame(raf);
     if (reduced()) { paint(REST_Y, TH0, 1); return; }
-    const W = 32, Z = .38, WW = 60, WZ = .3;
+    const W = 24, Z = .38, WW = 60, WZ = .3;
     let y = START_Y, vy = -80, th = TH0, vth = 0, t0 = 0, last = 0;
     const step = now => {
       if (!t0) t0 = last = now;
