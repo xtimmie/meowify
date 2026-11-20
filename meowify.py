@@ -37681,8 +37681,10 @@ function onSpPlSelect(val) {
     if (!isFileDrag(e) || blocked()) { internal = false; return; }
     e.preventDefault();
     hide();
-    const files = Array.from(e.dataTransfer.files || []).filter(f => EXTS.some(x => f.name.toLowerCase().endsWith(x)));
-    if (files.length) handleFiles({files});
+    const all = Array.from(e.dataTransfer.files || []);
+    const files = all.filter(f => EXTS.some(x => f.name.toLowerCase().endsWith(x)));
+    if (!files.length) { if (all.length) _showSyncToast('wrong file type, drop an audio file'); return; }
+    handleFiles({files, skipped: all.length - files.length});
   }, true);
 })();
 
