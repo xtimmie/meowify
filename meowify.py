@@ -37380,6 +37380,67 @@ function onSpPlSelect(val) {
 // ═══════════════════════════════════════════════
 // FILE IMPORT
 // ═══════════════════════════════════════════════
+// ═══════════════════════════════════════════════
+// DRAG-IN IMPORT
+// ═══════════════════════════════════════════════
+(function dragInImport() {
+  const EXTS = ['.mp3','.flac','.wav','.ogg','.opus','.aac','.m4a','.wma','.aiff','.ape'];
+  let el = null, hideT = 0, internal = false;
+  const isFileDrag = e => !!(e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files'));
+  const blocked = () => internal || (typeof _DO !== 'undefined' && _DO.busy);
+  function build() {
+    el = document.createElement('div');
+    el.id = 'dz';
+    el.innerHTML =
+      '<div class="dz-inner">' +
+        '<div class="dz-ico">' +
+          '<svg viewBox="0 0 64 64" width="96" height="96" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" style="overflow:visible">' +
+            '<path d="M12 50a4 4 0 0 0 4 4H48a4 4 0 0 0 4-4"/>' +
+            '<line class="dz-side" x1="12" y1="50" x2="12" y2="42" stroke-linecap="butt"/>' +
+            '<line class="dz-side" x1="52" y1="50" x2="52" y2="42" stroke-linecap="butt"/>' +
+            '<circle class="dz-cap" cx="12" cy="42" r="2" fill="currentColor" stroke="none"/>' +
+            '<circle class="dz-cap" cx="52" cy="42" r="2" fill="currentColor" stroke="none"/>' +
+            '<line class="dz-shaft" x1="32" y1="14" x2="32" y2="40" stroke-linecap="butt"/>' +
+            '<circle cx="32" cy="40" r="2" fill="currentColor" stroke="none"/>' +
+            '<path class="dz-head" d="M22 24L32 14L42 24"/>' +
+          '</svg>' +
+        '</div>' +
+        '<div class="dz-t">drop file to import song</div>' +
+        '<div class="dz-s">mp3, flac, wav, ogg, opus, m4a</div>' +
+      '</div>';
+    document.body.appendChild(el);
+  }
+  function show() {
+    if (!el) build();
+    // force a reflow when (re)opening so the arrow loop always restarts from frame 0
+    if (!el.classList.contains('on')) { void el.offsetWidth; el.classList.add('on'); }
+  }
+  function hide() {
+    clearTimeout(hideT);
+    if (el) el.classList.remove('on');
+  }
+  document.addEventListener('dragstart', () => { internal = true; }, true);
+  document.addEventListener('dragend', () => { internal = false; hide(); }, true);
+  document.addEventListener('dragover', e => {
+    if (!isFileDrag(e) || blocked()) return;
+    e.preventDefault();
+    try { e.dataTransfer.dropEffect = 'copy'; } catch (_) {}
+    show();
+    clearTimeout(hideT);
+    hideT = setTimeout(hide, 700);
+  }, true);
+  document.addEventListener('dragleave', e => {
+    if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) hide();
+  }, true);
+  document.addEventListener('drop', e => {
+    if (!isFileDrag(e) || blocked()) { internal = false; return; }
+    e.preventDefault();
+    hide();
+    const files = Array.from(e.dataTransfer.files || []).filter(f => EXTS.some(x => f.name.toLowerCase().endsWith(x)));
+    if (files.length) handleFiles({files});
+  }, true);
+})();
+
 async function handleFiles(input) {
   if (!input.files.length) return;
   const fd = new FormData();
