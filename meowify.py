@@ -17858,6 +17858,59 @@ body.nav-back-on #app:not(.mobile) .set-pc-tab .set-head{display:none}
   visibility:hidden;transition:opacity var(--dur-3,.2s) ease,visibility 0s var(--dur-3,.2s);
 }
 #modal-overlay.open{opacity:1;pointer-events:auto;visibility:visible;transition-delay:0s}
+/* drag-in import overlay */
+#dz{position:fixed;inset:0;z-index:99990;display:flex;align-items:center;justify-content:center;pointer-events:none;visibility:hidden;opacity:0;
+  background:color-mix(in oklch,var(--color-scrim,#000) 0%,transparent);
+  backdrop-filter:blur(0px);-webkit-backdrop-filter:blur(0px);
+  transition:opacity .28s ease,background .28s ease,backdrop-filter .28s ease,-webkit-backdrop-filter .28s ease,visibility 0s .28s}
+#dz.on{visibility:visible;opacity:1;
+  background:color-mix(in oklch,var(--color-scrim,#000) 48%,transparent);
+  backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2);
+  transition-delay:0s}
+#dz .dz-inner{display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;
+  transform:scale(.9) translateY(14px);opacity:0;
+  transition:transform .55s cubic-bezier(.34,1.56,.64,1),opacity .25s ease}
+#dz.on .dz-inner{transform:none;opacity:1}
+#dz .dz-ico{position:relative;width:132px;height:132px;display:grid;place-items:center;color:var(--color-primary)}
+#dz .dz-ico::before{content:"";position:absolute;inset:0;border-radius:50%;
+  background:radial-gradient(circle,color-mix(in oklch,var(--color-primary) 32%,transparent),transparent 68%)}
+#dz .dz-ico svg{position:relative}
+#dz .dz-t{font:var(--type-headline-small);font-variation-settings:var(--fv-headline);color:var(--color-on-surface)}
+#dz .dz-s{font:var(--type-body-small);color:var(--color-on-surface-variant);opacity:.8}
+#dz .dz-shaft,#dz .dz-side{transform-box:fill-box;transform-origin:50% 100%}
+#dz.on .dz-ico::before{animation:dz-glow 2.8s ease-in-out infinite}
+#dz.on .dz-shaft{animation:dz-shaft 2.8s infinite}
+#dz.on .dz-head{animation:dz-head 2.8s infinite}
+#dz.on .dz-side{animation:dz-side 2.8s infinite}
+#dz.on .dz-cap{animation:dz-cap 2.8s infinite}
+@keyframes dz-glow{0%,100%{transform:scale(.9);opacity:.7}50%{transform:scale(1.08);opacity:1}}
+@keyframes dz-shaft{
+  0%{transform:scaleY(1);animation-timing-function:cubic-bezier(.2,.9,.25,1)}
+  26%{transform:scaleY(1.35);animation-timing-function:cubic-bezier(.4,0,.6,1)}
+  46%{transform:scaleY(.88);animation-timing-function:ease-out}
+  58%{transform:scaleY(1.04);animation-timing-function:ease-in-out}
+  68%,100%{transform:scaleY(1)}}
+@keyframes dz-head{
+  0%{transform:translateY(0);animation-timing-function:cubic-bezier(.2,.9,.25,1)}
+  26%{transform:translateY(-9px);animation-timing-function:cubic-bezier(.4,0,.6,1)}
+  46%{transform:translateY(3.1px);animation-timing-function:ease-out}
+  58%{transform:translateY(-1px);animation-timing-function:ease-in-out}
+  68%,100%{transform:translateY(0)}}
+@keyframes dz-side{
+  0%,30%{transform:scaleY(1);animation-timing-function:cubic-bezier(.2,.9,.25,1)}
+  46%{transform:scaleY(1.95);animation-timing-function:ease-in-out}
+  56%{transform:scaleY(1.55);animation-timing-function:ease-in-out}
+  64%{transform:scaleY(1.8);animation-timing-function:ease-out}
+  72%,86%{transform:scaleY(1.7);animation-timing-function:ease-in-out}
+  100%{transform:scaleY(1)}}
+@keyframes dz-cap{
+  0%,30%{transform:translateY(0);animation-timing-function:cubic-bezier(.2,.9,.25,1)}
+  46%{transform:translateY(-7.6px);animation-timing-function:ease-in-out}
+  56%{transform:translateY(-4.4px);animation-timing-function:ease-in-out}
+  64%{transform:translateY(-6.4px);animation-timing-function:ease-out}
+  72%,86%{transform:translateY(-5.6px);animation-timing-function:ease-in-out}
+  100%{transform:translateY(0)}}
+@media (prefers-reduced-motion:reduce){#dz.on *{animation:none!important}}
 #modal-overlay .mbox{
   transform:scale(.97);transition:transform var(--dur-3,.2s) ease;
 }
