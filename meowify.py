@@ -19893,6 +19893,15 @@ function _precoverImg(url) {
   }
   if (_coverCache.size >= _COVER_CACHE_MAX) _coverCache.delete(_coverCache.keys().next().value);
   const img = new Image(); img.src = url; _coverCache.set(url, img);
+  if (img.decode) img.decode().catch(() => {});
+}
+function _decodeThen(img, fn) {
+  if (img.decode) img.decode().then(fn, fn);
+  else img.onload = img.onerror = fn;
+}
+function _keepCoverImgs(oldEl, newEl) {
+  const oi = oldEl && oldEl.querySelector('img'), ni = newEl && newEl.querySelector('img');
+  if (oi && ni && oi.getAttribute('src') === ni.getAttribute('src') && oi.complete && oi.naturalWidth) ni.replaceWith(oi);
 }
 function _precoverSongs(songs, limit) {
   const n = Math.min((songs||[]).length, limit || 80);
@@ -24143,11 +24152,13 @@ function updatePlayerUI(song) {
       // same cover already showing - no-op
     } else {
       const _pre = new Image();
-      _pre.onload = _pre.onerror = () => {
-        if (_coverGen !== _myGen) return; // superseded by a newer song
-        cov.innerHTML = `<img src="${_newSrc}" alt="">`;
-      };
+      _pre.decoding = 'sync';
+      _pre.alt = '';
       _pre.src = _newSrc;
+      _decodeThen(_pre, () => {
+        if (_coverGen !== _myGen) return; // superseded by a newer song
+        cov.replaceChildren(_pre);
+      });
     }
   } else {
     cov.innerHTML = '♪';
@@ -25695,17 +25706,18 @@ function renderNowPlaying(_preArg) {
         const _pre = new Image();
         _pre.className = 'np-cover';
         _pre.alt = '';
-        _pre.onload = _pre.onerror = () => {
+        _pre.decoding = 'sync';
+        _pre.src = _npCovSrc;
+        _decodeThen(_pre, () => {
           if (_coverGen !== _npGen) return; // superseded
           // preserve mv container + btn
           const _mvCont2 = _existCovInner.querySelector('#np-mv-container');
           const _mvOvr2  = _existCovInner.querySelector('#np-mv-overlay-controls');
-          _existCovInner.innerHTML = `<img class="np-cover" src="${_npCovSrc}" alt="">`;
+          _existCovInner.replaceChildren(_pre);
           if (_mvCont2) _existCovInner.appendChild(_mvCont2);
           if (_mvOvr2)  _existCovInner.appendChild(_mvOvr2);
           _existCovInner.onclick = () => openCoverLightbox(_npCovSrc);
-        };
-        _pre.src = _npCovSrc;
+        });
       }
     } else {
       const _mvCont3 = _existCovInner.querySelector('#np-mv-container');
@@ -29507,7 +29519,7 @@ function _queueRefreshRow(i) {
   if (_qvlist) { _qvlist.refreshRow(i); return; }
   const inner = document.getElementById('queue-inner');
   const old = inner && inner.querySelectorAll('.song-row')[i];
-  if (old) old.replaceWith(_makeQueueRow(S.queue[i], i));
+  if (old) { const _nr = _makeQueueRow(S.queue[i], i); _keepCoverImgs(old, _nr); old.replaceWith(_nr); }
 }
 
 function _queueAfterFullRender(inner, hadSig, prevScroll) {
@@ -34454,6 +34466,7 @@ class VirtualList {
     row.style.cssText += ';position:absolute;top:' + this._top(i) + 'px;left:0;right:0;width:' + (_rowW || '100%');
     if (this._drag) { const _t = this._top(i); if (_t > -1000) this._numAt(row, _t); }
     _regDel(old.dataset.id, old);
+    _keepCoverImgs(old, row);
     old.replaceWith(row);
     this._nodes.set(i, row);
     if (row.dataset.id) _regAdd(row.dataset.id, row);
