@@ -6339,9 +6339,177 @@ def mu_static(fn):
     if not p.exists() or not (p == base or base in p.parents): return '', 404
     return send_file(str(p), max_age=0, conditional=True)
 
+_YT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+_YT_VID_RE = re.compile(r'[A-Za-z0-9_-]{11}')
+_YT_TTL = 5 * 3600
+_YT_CHUNK = 8 * 1024 * 1024
+_YT_STREAM = {}
+_YT_META = {}
+_YT_GHOST = {}
+_YT_COVERS = {}
+_YT_MUTEX = threading.Lock()
+_YT_LOCKS = {}
+
+def _yt_lock(key):
+    with _YT_MUTEX:
+        return _YT_LOCKS.setdefault(key, threading.Lock())
+
+def _yt_resolve(vid, bad=None):
+    with _yt_lock(vid):
+        e = _YT_STREAM.get(vid)
+        if e and e['exp'] > time.time() and e['url'] != bad:
+            return e
+        clients = [None, 'android_vr', 'mweb'] if IS_ANDROID else [None]
+        lines = []
+        for cl in clients:
+            cmd = ['yt-dlp', '--no-playlist', '--no-warnings', '-f', 'bestaudio[ext=m4a]/bestaudio', '--print', 'urls', '--print', 'ext']
+            if cl:
+                cmd += ['--extractor-args', 'youtube:player_client=' + cl]
+            cmd += ['--', 'https://www.youtube.com/watch?v=' + vid]
+            try:
+                r = _subrun(cmd, capture_output=True, text=True, timeout=30)
+            except Exception as ex:
+                _log_server.warning(f'[yt-stream] resolve {vid} failed: {ex}')
+                continue
+            lines = [x.strip() for x in (r.stdout or '').splitlines() if x.strip()]
+            if r.returncode == 0 and lines and lines[0].startswith('http'):
+                break
+            lines = []
+        if not lines:
+            return None
+        ext = lines[1] if len(lines) > 1 else 'm4a'
+        e = {'url': lines[0], 'mime': {'m4a': 'audio/mp4', 'webm': 'audio/webm'}.get(ext, 'audio/mpeg'), 'exp': time.time() + _YT_TTL}
+        _YT_STREAM[vid] = e
+        if len(_YT_STREAM) > 300:
+            _YT_STREAM.pop(next(iter(_YT_STREAM)))
+        return e
+
+def _yt_open(url, a, b):
+    req = _urllib_request.Request(url, headers={'User-Agent': _YT_UA, 'Range': f'bytes={a}-{b}'})
+    return _urllib_request.urlopen(req, timeout=20)
+
+def _yt_ghost_vid(tid):
+    with _yt_lock('g' + tid):
+        if tid in _YT_GHOST:
+            return _YT_GHOST[tid]
+        with db() as c:
+            r = c.execute("SELECT video_id, title, artist FROM album_tracks WHERE id=?", (tid,)).fetchone()
+        if not r:
+            return None
+        vid = r['video_id'] or ''
+        if not _YT_VID_RE.fullmatch(vid):
+            vid = ''
+            q = ' - '.join(x for x in ((r['artist'] or '').strip(), (r['title'] or '').strip()) if x)
+            try:
+                tracks, _alb = _search_ytm(q) if q else ([], [])
+            except Exception as ex:
+                _log_server.warning(f'[yt-stream] ghost search {tid} failed: {ex}')
+                return None
+            for t in tracks:
+                if t.get('result_type') == 'song' and t.get('_score', 0) >= 0.45 and _YT_VID_RE.fullmatch(t.get('video_id') or ''):
+                    vid = t['video_id']
+                    break
+            if not vid:
+                return None
+            with db() as c:
+                c.execute("UPDATE album_tracks SET video_id=? WHERE id=? AND (video_id IS NULL OR video_id='')", (vid, tid))
+        _YT_GHOST[tid] = vid
+        return vid
+
+def _yt_stream_response(vid):
+    if not _YT_VID_RE.fullmatch(vid or ''):
+        return '', 404
+    m = re.fullmatch(r'bytes=(\d+)-(\d*)', (request.headers.get('Range') or '').strip())
+    start = int(m.group(1)) if m else 0
+    want = int(m.group(2)) if m and m.group(2) else None
+    ent = _yt_resolve(vid)
+    first = None
+    for attempt in range(2):
+        if not ent:
+            return '', 502
+        try:
+            first = _yt_open(ent['url'], start, start + _YT_CHUNK - 1 if want is None else min(want, start + _YT_CHUNK - 1))
+            break
+        except _urllib_error.HTTPError as ex:
+            if ex.code == 416:
+                return '', 416
+            if attempt == 0 and ex.code in (403, 404, 410):
+                ent = _yt_resolve(vid, bad=ent['url'])
+                continue
+            return '', 502
+        except Exception:
+            return '', 502
+    if first is None:
+        return '', 502
+    mt = re.search(r'/(\d+)$', first.headers.get('Content-Range') or '')
+    if not mt:
+        first.close()
+        return '', 502
+    total = int(mt.group(1))
+    end = total - 1 if want is None else min(want, total - 1)
+    if start > end:
+        first.close()
+        return '', 416
+    def _gen():
+        pos, resp = start, first
+        try:
+            while True:
+                while True:
+                    b = resp.read(65536)
+                    if not b:
+                        break
+                    pos += len(b)
+                    yield b
+                resp.close()
+                if pos > end:
+                    return
+                resp = _yt_open(ent['url'], pos, min(end, pos + _YT_CHUNK - 1))
+        except Exception as ex:
+            _log_server.debug(f'[yt-stream] {vid} pipe ended: {ex}')
+        finally:
+            try: resp.close()
+            except Exception: pass
+    hdr = {'Content-Type': ent['mime'], 'Accept-Ranges': 'bytes', 'Content-Length': str(end - start + 1), 'Cache-Control': 'private, no-store'}
+    if m:
+        hdr['Content-Range'] = f'bytes {start}-{end}/{total}'
+    return Response(_gen(), status=206 if m else 200, headers=hdr)
+
+def _yt_cover(vid):
+    tu = (_YT_META.get(vid) or {}).get('thumb') or ''
+    if not tu:
+        return '', 404
+    import urllib.parse as _up
+    host = _up.urlparse(tu).hostname or ''
+    if not host.endswith(('.ytimg.com', '.googleusercontent.com', '.ggpht.com')):
+        return '', 404
+    b = _YT_COVERS.get(tu)
+    if b is None:
+        try:
+            with _urllib_request.urlopen(_urllib_request.Request(tu, headers={'User-Agent': _YT_UA}), timeout=10) as rr:
+                b = rr.read(4 * 1024 * 1024)
+        except Exception:
+            return '', 404
+        _YT_COVERS[tu] = b
+        if len(_YT_COVERS) > 150:
+            _YT_COVERS.pop(next(iter(_YT_COVERS)))
+    return Response(b, mimetype='image/jpeg', headers={'Cache-Control': 'private, max-age=3600'})
+
+@app.route('/api/yt-stream/register', methods=['POST'])
+def api_yt_stream_register():
+    d = request.get_json(silent=True) or {}
+    for it in (d.get('items') or [])[:200]:
+        vid = str((it or {}).get('video_id') or '')
+        if _YT_VID_RE.fullmatch(vid):
+            _YT_META[vid] = {'thumb': str(it.get('thumbnail') or '')}
+    while len(_YT_META) > 600:
+        _YT_META.pop(next(iter(_YT_META)))
+    return jsonify({'ok': True})
+
 @app.route('/audio/<sid>')
 def audio(sid):
     if not re.fullmatch(r'[\w\-]+', sid): return '', 400
+    if sid.startswith('yt_'): return _yt_stream_response(sid[3:])
+    if sid.startswith('ytg_'): return _yt_stream_response(_yt_ghost_vid(sid[4:]) or '')
     with db() as c:
         row = c.execute(
             "SELECT file_path, cover_path, title, artist, album, source, source_id, sync_id FROM songs WHERE id=?",
@@ -6383,6 +6551,11 @@ def audio(sid):
 
 @app.route('/cover/<sid>')
 def cover(sid):
+    if sid.startswith('yt_'): return _yt_cover(sid[3:])
+    if sid.startswith('ytg_'):
+        with db() as c:
+            _g = c.execute("SELECT album_id FROM album_tracks WHERE id=?", (sid[4:],)).fetchone()
+        sid = _g[0] if _g and _g[0] else sid
     if sid.startswith('sgl_'): sid = sid[4:]  # fake single album, its cover is the song's
     if not re.fullmatch(r'[\w\-]+', sid): return '', 400
     with db() as c:
@@ -22222,6 +22395,7 @@ function buildQueue(songs, startIdx, source) {
     S.qi = startIdx;
   }
   S.queue.slice(S.qi, S.qi + 4).forEach(s => {
+    if (s._yt) return;
     engine.preload(s.id);
     if (CFG.volume_norm && s.loudness_lufs == null) ensureLoudness(s);
   });
@@ -32246,7 +32420,7 @@ function _songRowBase(s,num,pid,opts={},vlistIdx,type){
       :isUnavail
       ?`<div style="width:28px;flex-shrink:0"></div>`
     :`<button class="smenu-btn mu-ripple" onclick="event.stopPropagation();songCtx(event,'${s.id}','${pid||''}')">${MEOW_ICONS.more}</button>`;
-    const clickHandler=isGhost?`onclick="startGhostDownload('${s.id}')"`
+    const clickHandler=isGhost?`onclick="playGhostStream(this)"`
       :isSpecial&&!isGhost?''
       :`oncontextmenu="songCtx(event,'${s.id}','${pid||''}')"`; 
     return`<div class="song-row-mobile${isSpecial?'':' mu-ripple'}${isSel?' selected':''}${isDling?' dl-active':''}${isUnavail?' dl-unavailable':''}\" data-id=\"${s.id}\" data-ghost-id=\"${isGhost?s.id:''}\" data-pid=\"${pid||''}\" data-idx=\"${idx}\" data-num=\"${num}\" style=\"${isGhost?'opacity:0.5;':''}\" data-ripple ${clickHandler}
@@ -32266,7 +32440,7 @@ function _songRowBase(s,num,pid,opts={},vlistIdx,type){
   const _featDisp=s.featuring_artists?(s.artist||'')+' feat. '+s.featuring_artists:(s.artist||'');
   const cell={};
 
-  cell.num=_snumHtml(num,{numStyle:isGhost?'opacity:0.45':'',bars:!isSpecial,play:!isSpecial,onclick:'event.stopPropagation();playFromList(S.viewSongs,'+_rowIdx+')'});
+  cell.num=_snumHtml(num,{numStyle:isGhost?'opacity:0.45':'',bars:!isSpecial,play:!isSpecial||isGhost,onclick:isGhost?'event.stopPropagation();playGhostStream(this)':'event.stopPropagation();playFromList(S.viewSongs,'+_rowIdx+')'});
 
   cell.thumb=`<div class="sthumb">${cov}</div>`;
   const _ghostTitleWrap = isGhost ? 'opacity:0.45;' : '';
@@ -35900,6 +36074,8 @@ function renderSearchResults() {
             <div class="search-track-title">${esc(t.title)}</div>
             <div class="search-track-artist">${esc(t.artist)}${t.duration ? ' · ' + fmt(t.duration) : ''}${t.result_type === 'video' ? ' · music video' : ''}</div>
           </div>
+          <button class="btn btn-fill mu-ripple" style="padding:7px 12px;font:var(--type-label-large);margin-right:6px"
+            onclick="playYtTrack(${i})">${MEOW_ICONS.play}</button>
           <button class="btn btn-fill mu-ripple" style="padding:7px 16px;font:var(--type-label-large)"
             onclick="dlTrack(${i})">download</button>
         </div>`;
@@ -35934,6 +36110,8 @@ async function showYtmAlbum(browseId) {
     <div>
       <div style="font:var(--type-title-large);font-variation-settings:var(--fv-title)">${esc(album.title)}</div>
       <div style="font:var(--type-body-medium);color:var(--color-on-surface-variant)">${esc(album.artist)}${album.year ? ' · ' + esc(album.year) : ''}</div>
+      <button class="btn btn-fill mu-ripple" style="margin-top:8px;margin-right:6px;padding:6px 14px;font:var(--type-label-large)"
+        onclick="playYtAlbum('${album.browse_id}')">${MEOW_ICONS.play} play</button>
       <button class="btn btn-fill mu-ripple" style="margin-top:8px;padding:6px 14px;font:var(--type-label-large)"
         onclick="dlYtmAlbum('${album.browse_id}')" style="display:inline-flex;align-items:center;gap:6px">${MEOW_ICONS.download} download all</button>
     </div>
@@ -35947,12 +36125,73 @@ async function showYtmAlbum(browseId) {
         <div class="search-track-title">${esc(t.title)}</div>
         <div class="search-track-artist">${esc(t.artist)}${t.duration ? ' · ' + fmt(t.duration) : ''}</div>
       </div>
+      <button class="btn btn-fill mu-ripple" style="padding:6px 12px;font:var(--type-label-large);margin-right:6px"
+        onclick="playYtAlbum('${album.browse_id}',${i})">${MEOW_ICONS.play}</button>
       <button class="btn btn-fill mu-ripple" style="padding:6px 12px;font:var(--type-label-large)"
         onclick="dlYtmTrack('${_tid}')" style="display:inline-flex;align-items:center;justify-content:center">${MEOW_ICONS.download}</button>
     </div>`;
   });
   html += '</div>';
   box.innerHTML = html;
+}
+
+function _ytOwned(vid) {
+  return S.library.find(s => s.dl_state !== 'unavailable' && s.source_id && String(s.source_id).includes(vid)) || null;
+}
+
+function _ytSong(vid, o) {
+  return _ytOwned(vid) || {id: 'yt_' + vid, title: o.title || 'untitled', artist: o.artist || '', album: o.album || '', duration: o.duration || 0, cover_path: 'yt', source: 'youtube', source_id: vid, dl_state: 'ready', _yt: true, _thumb: o.thumbnail || ''};
+}
+
+async function _playYtSongs(songs, idx) {
+  if (!songs.length) return;
+  const items = songs.filter(s => s._yt && s._thumb).map(s => ({video_id: s.source_id, thumbnail: s._thumb}));
+  if (items.length) await api('POST', '/api/yt-stream/register', {items});
+  playFromList(songs, idx, {type: 'single', id: null});
+}
+
+function playYtTrack(i) {
+  const t = _searchTracks[i];
+  if (!t || !t.video_id) return;
+  _playYtSongs([_ytSong(t.video_id, t)], 0);
+}
+
+function playYtAlbum(browseId, from) {
+  const album = _ytmAlbumCache[browseId];
+  if (!album) return;
+  if (from !== undefined && !(album.tracks[from] && album.tracks[from].video_id)) return;
+  const songs = [];
+  let idx = 0;
+  album.tracks.forEach((t, i) => {
+    if (!t.video_id) return;
+    if (i === from) idx = songs.length;
+    songs.push(_ytSong(t.video_id, {title: t.title, artist: t.artist, album: album.title, duration: t.duration, thumbnail: album.thumbnail}));
+  });
+  _playYtSongs(songs, idx);
+}
+
+async function playGhostStream(el) {
+  const tid = el?.closest?.('[data-ghost-id]')?.dataset.ghostId;
+  if (!tid) return;
+  const td = await api('GET', '/api/album_tracks/' + tid);
+  if (!td || td.error) return;
+  const tracks = await api('GET', '/api/albums/' + td.album_id + '/all-tracks') || [];
+  const alb = S.albums.find(a => a.id === td.album_id);
+  const songs = [];
+  let idx = 0;
+  for (const t of tracks) {
+    let s = null;
+    if (t.owned) {
+      s = S.library.find(x => x.id === t.song_id) || null;
+      if (s && s.dl_state === 'unavailable') s = null;
+    } else {
+      s = {id: 'ytg_' + t.id, title: t.title || 'untitled', artist: t.artist || '', album: alb ? alb.title : '', album_id: td.album_id, duration: 0, track_num: t.track_num, cover_path: 'yt', source: 'youtube', dl_state: 'ready', _yt: true};
+    }
+    if (!s) continue;
+    if (t.id === tid) idx = songs.length;
+    songs.push(s);
+  }
+  playFromList(songs, idx, {type: 'single', id: null});
 }
 
 function dlYtmAlbum(browseId) {
@@ -40682,18 +40921,18 @@ async function loadData() {
   const _oldQi = S.qi, _oldAf = S._qActiveFrom || 0;
   let _keptBeforeQi = 0, _keptBeforeAf = 0, _curKept = false;
   S.queue = S.queue.filter((s, n) => {
-    const ok = s._qsw || validIds.has(s.id);
+    const ok = s._qsw || s._yt || validIds.has(s.id);
     if (ok && n < _oldQi) _keptBeforeQi++;
     if (ok && n < _oldAf) _keptBeforeAf++;
     if (ok && n === _oldQi) _curKept = true;
     return ok;
-  }).map(s => s._qsw ? s : (s._qa ? Object.assign({}, _libById.get(s.id), { _qa: true }) : _libById.get(s.id)));
+  }).map(s => (s._qsw || s._yt) ? s : (s._qa ? Object.assign({}, _libById.get(s.id), { _qa: true }) : _libById.get(s.id)));
   S._qActiveFrom = _keptBeforeAf;
-  S._unshuffledQueue = S._unshuffledQueue.filter(s => validIds.has(s.id)).map(s => _libById.get(s.id));
+  S._unshuffledQueue = S._unshuffledQueue.filter(s => s._yt || validIds.has(s.id)).map(s => s._yt ? s : _libById.get(s.id));
   if (S.cur && _libById.has(S.cur.id)) S.cur = _libById.get(S.cur.id);
   if (S._continueFrom && _libById.has(S._continueFrom.startId)) S._continueFrom.start = _libById.get(S._continueFrom.startId);
   if (S._chaosNext && _libById.has(S._chaosNext.id)) S._chaosNext = _libById.get(S._chaosNext.id);
-  if (Array.isArray(S._chaosHistory)) S._chaosHistory = S._chaosHistory.filter(s => _libById.has(s.id)).map(s => _libById.get(s.id));
+  if (Array.isArray(S._chaosHistory)) S._chaosHistory = S._chaosHistory.filter(s => s._yt || _libById.has(s.id)).map(s => s._yt ? s : _libById.get(s.id));
   S.qi = _curKept ? _keptBeforeQi : Math.max(0, Math.min(_keptBeforeQi, S.queue.length - 1));
   const cfg = await api('GET', '/api/settings');
   const _prevCfg = CFG; // compare against this so unchanged settings arent reapplied
@@ -40733,7 +40972,7 @@ async function loadData() {
   }
   renderPlNav();
   _refreshCurNormGain();
-  if (S.cur && validIds.has(S.cur.id)) {
+  if (S.cur && (S.cur._yt || validIds.has(S.cur.id))) {
     updatePlayerUI(S.cur);
     updateHighlights();
     _qSig = null; // force the queue to rebuild from the fresh song objects
