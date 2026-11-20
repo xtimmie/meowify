@@ -19586,15 +19586,17 @@ function renderTable(viewName,songs,pid,listId,rowsOverride){
   const tStyle=_tableStyle(cols);
   S.viewSongs=[...songs];
   _rebuildViewIdx();
-  if(!rowsOverride && songs.length > (listId==='pl-rows' ? 400 : 60)){
+  if(!rowsOverride && songs.length > (listId==='pl-rows' ? 400 : 0)){
     const cid='vlist-'+Math.random().toString(36).slice(2);
-    requestAnimationFrame(()=>{
+    const _mkVl=()=>{
       const el=document.getElementById(cid);
-      if(!el)return;
+      if(!el)return false;
       if(S._vlist){S._vlist.destroy();S._vlist=null;}
       S._vlist=new VirtualList(el,songs,pid,{view:viewName,cols,template});
       _initListHeaderPin();_initColResizeObserver();
-    });
+      return true;
+    };
+    queueMicrotask(()=>{ if(!_mkVl()) requestAnimationFrame(_mkVl); });
     return`<div class="song-table" style="${tStyle}">${headerHtml}<div id="${cid}" style="display:flex;flex-direction:column"></div></div>`;
   }
   const rows=rowsOverride??songs.map((s,i)=>songRow(s,i+1,pid,{view:viewName,cols,template},i)).join('');
@@ -24827,7 +24829,7 @@ function renderLibrary(){
   const _sameOrder = _newIds === _oldIds && _calcListCompact('library') === !!S._lastLibCompact;
   const _dKey = getViewCols('library').join(',') + '|' + (_calcListCompact('library') ? 1 : 0) + '|' + S.libSort + S.libSortDir + '|' + S.libSearch.trim();
 
-  if (songs.length > 60) {
+  if (songs.length > 0) {
     // vlist path
     let _dOk = !!(S._vlist && _existingVlist && !_sameOrder && S._lastLibArr && S._lastLibKey === _dKey);
     if (_dOk) {
@@ -34329,7 +34331,7 @@ class VirtualList {
       });
       this._resizeObs.observe(this._scroller);
     }
-    requestAnimationFrame(() => {
+    const _boot = () => {
       this._remeasure();
       // probe a real row to get the true rendered height (accounts for zoom,
       // padding, line-height etc.) before painting any visible rows
@@ -34387,7 +34389,8 @@ class VirtualList {
           }
         }, 350);
       }
-    });
+    };
+    if (VirtualList._rhCache[VirtualList._rhKey()] > 0) _boot(); else requestAnimationFrame(_boot);
   }
 
   scrollToIndex(i) {
