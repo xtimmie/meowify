@@ -5338,11 +5338,11 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                             _raw_title, re.I))
                         _gq_title = _mv_title_to_query(_raw_title) if _is_mv else _strip_brackets(_raw_title)
                         _gq_artist = '' if _is_mv else (_yt_artist.split(',')[0].strip() if _yt_artist else '')
-                        _skip_title = not _is_mv
+                        _skip_title = False
                     else:
                         _gq_title = _mv_title_to_query(pre_title or q or '') if _is_video_snap else _strip_brackets(pre_title or '')
                         _gq_artist = '' if _is_video_snap else _strip_brackets(pre_artist or '')
-                        _skip_title = not _is_video_snap
+                        _skip_title = False
                     if not _gq_title:
                         return
                     _pf = _prefetch_genius(_gq_title, _gq_artist, tok)
