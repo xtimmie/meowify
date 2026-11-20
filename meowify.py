@@ -20193,6 +20193,7 @@ class AudioEngine {
   }
 
   _clrT() {
+    this._preEpoch = (this._preEpoch | 0) + 1;
     clearTimeout(this._pt); clearTimeout(this._et); clearTimeout(this._xfEt);
     if (this._pg) { clearTimeout(this._pg); this._pg = null; }
     this._pt = this._et = this._xfEt = null;
@@ -20253,6 +20254,17 @@ class AudioEngine {
     setTimeout(() => { try { s.el.remove(); } catch(e) {} }, 0);
   }
 
+  _installNxt(n) {
+    const old = this.nxt;
+    if (old && old.src !== n.src) {
+      this._stopSrc(old.src);
+      if (old.src) { try { old.src.disconnect(); } catch(e){} }
+      if (old.srcGain) { try { old.srcGain.disconnect(); } catch(e){} }
+      if (old.normGain) { try { old.normGain.disconnect(); } catch(e){} }
+    }
+    this.nxt = n;
+  }
+
   _stopSrc(s) { if (s) { try { s.stop(); } catch(e){} } }
 
   _stopCur() {
@@ -20269,6 +20281,7 @@ class AudioEngine {
   }
 
   _stopNxt() {
+    this._preEpoch = (this._preEpoch | 0) + 1;
     if (this.nxt) {
       this._abortFetch(this.nxt.songId);
       this._stopSrc(this.nxt.src);
@@ -20321,6 +20334,8 @@ class AudioEngine {
 
   _schedPreload(getNext) {
     if (!this.cur) return;
+    clearTimeout(this._pt);
+    const _ep = this._preEpoch = (this._preEpoch | 0) + 1;
     const rem = (this.cur.startedAt + this.cur.dur) - this.ctx.currentTime;
     const nid = getNext();
     if (nid && this._normGainMap[nid] === undefined) {
@@ -20340,7 +20355,7 @@ class AudioEngine {
         if (nextNid === this.cur.songId && S.repeat !== 'one') return;
         try {
           const buf = await this._decode(nextNid);
-          if (!this.cur) return;
+          if (_ep !== this._preEpoch || !this.cur) return;
           const endAt = this.cur.startedAt + this.cur.dur;
           const cfStart = endAt - this.crossfade;
           if (cfStart <= this.ctx.currentTime) return;
@@ -20351,7 +20366,7 @@ class AudioEngine {
           const _fadeOut = Float32Array.from({length: _N}, (_, i) => Math.cos((i / (_N - 1)) * Math.PI * 0.5));
           srcGain.gain.setValueCurveAtTime(_fadeIn, cfStart, this.crossfade);
           src.start(cfStart, 0);
-          this.nxt = { src, srcGain, normGain, buf, scheduledAt: endAt, srcStartedAt: cfStart, songId: nextNid, dur: this._trueDur(buf) };
+          this._installNxt({ src, srcGain, normGain, buf, scheduledAt: endAt, srcStartedAt: cfStart, songId: nextNid, dur: this._trueDur(buf) });
           if (this.cur.srcGain) {
             this.cur.srcGain.gain.cancelScheduledValues(cfStart);
             this.cur.srcGain.gain.setValueCurveAtTime(_fadeOut, cfStart, this.crossfade);
@@ -20386,12 +20401,12 @@ class AudioEngine {
       try {
         const buf = await this._decode(nextNid);
         const nextNormGain = this._normGainMap[nextNid] || 1;
-        if (!this.cur) return;
+        if (_ep !== this._preEpoch || !this.cur) return;
         const endAt = this.cur.startedAt + this.cur.dur;
         if (endAt <= this.ctx.currentTime) return;
         const {src, srcGain, normGain} = this._mkSrc(buf, nextNormGain);
         src.start(endAt, 0);
-        this.nxt = { src, srcGain, normGain, buf, scheduledAt: endAt, srcStartedAt: endAt, songId: nextNid, dur: this._trueDur(buf) };
+        this._installNxt({ src, srcGain, normGain, buf, scheduledAt: endAt, srcStartedAt: endAt, songId: nextNid, dur: this._trueDur(buf) });
       } catch(e) { console.warn('preload fail', e); }
     }, delay);
   }
@@ -24235,7 +24250,7 @@ function updateHighlights() {
   // fast path: nothing changed (and the rendered rows still carry the state)
   if (curId === _lastHighlightId && playing === _lastHighlightPlaying) {
     let _hlOk = true;
-    if (curId) for (const r of _regGet(curId)) { if (!r.classList.contains('playing') || r.classList.contains('paused') === playing) { _hlOk = false; break; } }
+    if (curId) for (const r of _regGet(curId)) { if (r.isConnected && (!r.classList.contains('playing') || r.classList.contains('paused') === playing)) { _hlOk = false; break; } }
     if (_hlOk) {
       _queueRenderSoon();
       return;
@@ -32135,7 +32150,9 @@ function _rebuildViewIdx() {
 
 function songRow(s,num,pid,opts,vlistIdx,type){
   const _h=_songRowBase(s,num,pid,opts,vlistIdx,type);
-  return (s.queue_skip&&S.view==='library')?_h.replace('class="song-row','class="q-disabled song-row'):_h;
+  let _pre=(s.queue_skip&&S.view==='library')?'q-disabled ':'';
+  if(!type&&S.cur&&s.id===S.cur.id)_pre+='playing '+(S.isPlaying?'':'paused ');
+  return _pre?_h.replace('class="song-row','class="'+_pre+'song-row'):_h;
 }
 
 function _songRowBase(s,num,pid,opts={},vlistIdx,type){
@@ -36079,10 +36096,20 @@ const _activeDownloadWipes = new Map(); // song_id -> progress %
 // ── row registry: id -> Set<HTMLElement> ──────────────────────────────────────
 // maintained by songRow DOM insertion (VirtualList + static renders)
 const _rowRegistry = new Map();
+function _applyPlayState(r) {
+  r.classList.add('playing');
+  r.classList.toggle('paused', !S.isPlaying);
+  const btn = r.querySelector('.snum-play');
+  if (btn) {
+    btn.innerHTML = _snumIcon(S.isPlaying);
+    btn.onclick = (e) => { e.stopPropagation(); togglePlay(); };
+  }
+}
 function _regAdd(id, el) {
   if (!id) return;
   if (!_rowRegistry.has(id)) _rowRegistry.set(id, new Set());
   _rowRegistry.get(id).add(el);
+  if (S.cur && id === S.cur.id && !el.closest('#queue-inner')) _applyPlayState(el);
 }
 function _regDel(id, el) {
   const s = _rowRegistry.get(id);
