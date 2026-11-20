@@ -15773,6 +15773,121 @@ def api_song_cover_remove(sid):
         _set_song_cover(c, sid, None)
     return jsonify({'ok': True})
 
+_COVER_URL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+
+def _cover_url_fetch(url, limit=12 * 1024 * 1024):
+    """plain http(s) only, size capped. returns (bytes, content type, final url after redirects)"""
+    import urllib.request as _ur
+    if not re.match(r'https?://', url, re.I):
+        raise ValueError('only http and https links work')
+    req = _ur.Request(url, headers={'User-Agent': _COVER_URL_UA, 'Accept': 'image/*,text/html;q=0.9,*/*;q=0.5', 'Accept-Language': 'en-US,en;q=0.8'})
+    with _ur.urlopen(req, timeout=15) as r:
+        data = r.read(limit + 1)
+        ct = (r.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        final = r.geturl()
+    if len(data) > limit:
+        raise ValueError('that file is too big')
+    return data, ct, final
+
+def _cover_url_from_html(page, base):
+    """og:image / twitter:image of a page (genius, bandcamp, soundcloud, most sites)"""
+    import html as _hl, urllib.parse as _up
+    found = {}
+    for tag in re.findall(r'<meta\b[^>]*>', page, re.I):
+        m = re.search(r'(?:property|name)\s*=\s*["\'](og:image|og:image:secure_url|twitter:image|twitter:image:src)["\']', tag, re.I)
+        cm = re.search(r'content\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+        if m and cm:
+            found.setdefault(m.group(1).lower(), cm.group(1))
+    for k in ('og:image', 'og:image:secure_url', 'twitter:image', 'twitter:image:src'):
+        if found.get(k):
+            return _up.urljoin(base, _hl.unescape(found[k].strip()))
+    return None
+
+def _cover_url_genius_api(url):
+    """genius often blocks page scraping, so a song link is matched through the api search instead"""
+    import urllib.parse as _up
+    tok = CFG.get('genius_token', '')
+    if not tok:
+        return None
+    path = _up.unquote(_up.urlparse(url).path).strip('/')
+    if not path.lower().endswith('-lyrics'):
+        return None
+    for h in _genius_get('/search?q=' + _up.quote(path[:-7].replace('-', ' ')), tok).get('hits', []):
+        r = h.get('result') or {}
+        if h.get('type') == 'song' and _up.unquote(_up.urlparse(r.get('url') or '').path).strip('/').lower() == path.lower():
+            sd = _genius_get(f"/songs/{r.get('id')}", tok).get('song') or {}
+            return sd.get('song_art_image_url') or sd.get('header_image_thumbnail_url')
+    return None
+
+def _cover_from_url(url):
+    """image bytes for a link: a direct image, the art of a youtube / ytm video, or the og:image of any page"""
+    import urllib.parse as _up
+    host = (_up.urlparse(url).hostname or '').lower()
+    if host.endswith(('youtube.com', 'youtu.be')):
+        m = re.search(r'(?:youtu\.be/|[?&]v=|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})', url)
+        if m:
+            # the square art ytm has for the video beats the letterboxed video thumbnail
+            try:
+                info = _import_ytmusic().get_song(m.group(1))
+                tu = _ytm_thumbnail(((info.get('videoDetails') or {}).get('thumbnail') or {}).get('thumbnails') or [])
+                if tu:
+                    return _cover_url_fetch(tu)[0]
+            except Exception as _ye:
+                _log_ytm.warning('cover from url: ytm art failed, trying the page: %s', _ye)
+    is_genius = host.endswith('genius.com')
+    data = None
+    try:
+        data, ct, final = _cover_url_fetch(url)
+    except Exception:
+        if not is_genius:
+            raise
+    if data is not None:
+        if ct.startswith('image/'):
+            return data
+        img = _cover_url_from_html(data.decode('utf-8', 'ignore'), final)
+        if img:
+            return _cover_url_fetch(img)[0]
+    if is_genius:
+        img = _cover_url_genius_api(url)
+        if img:
+            return _cover_url_fetch(img)[0]
+    raise ValueError('no cover art found at that link')
+
+def _cover_normalize(data):
+    """has to be a real image, covers are stored as .jpg so anything else gets converted"""
+    from PIL import Image
+    import io as _io
+    try:
+        im = Image.open(_io.BytesIO(data))
+        im.load()
+    except Exception:
+        raise ValueError('that link did not give a readable image')
+    if im.format == 'JPEG':
+        return data
+    out = _io.BytesIO()
+    im.convert('RGB').save(out, 'JPEG', quality=92)
+    return out.getvalue()
+
+@app.route('/api/songs/<sid>/cover-from-url', methods=['POST'])
+def api_song_cover_from_url(sid):
+    """pull the cover from a link the user points at (genius, youtube, any page with cover art or a direct image)"""
+    url = str((request.get_json(silent=True) or {}).get('url') or '').strip()
+    if not url:
+        return jsonify({'error': 'paste a link first'}), 400
+    if not re.match(r'https?://', url, re.I):
+        url = 'https://' + url
+    with db() as c:
+        if not c.execute("SELECT 1 FROM songs WHERE id=?", (sid,)).fetchone():
+            return jsonify({'error': 'not found'}), 404
+    try:
+        data = _cover_normalize(_cover_from_url(url))
+    except Exception as e:
+        return jsonify({'error': str(e)[:200]}), 400
+    with db() as c:
+        cov = write_cover(sid, data)
+        _set_song_cover(c, sid, cov)
+    return jsonify({'ok': True, 'cover_path': cov})
+
 @app.route('/api/songs/<sid>/cover-revert', methods=['POST'])
 def api_song_cover_revert(sid):
     """put the original cover back (cover_orig stays, so any later override can be reverted again)"""
@@ -30209,6 +30324,33 @@ async function _sdUseAlbumCover(sid) {
   const e = document.getElementById('sd-err');
   if (e) { e.textContent = (r && r.error) || 'could not use the album cover'; e.style.display = 'block'; e.scrollIntoView({block: 'nearest'}); }
 }
+const _SD_ICO_LINK = '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1.5 1.5M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1.5-1.5"/></svg>';
+// inline row under the cover for "pull from url", lives inside the editor so unsaved edits stay untouched
+function _sdUrlRow(sid) {
+  if (!document.getElementById('sd-url-row')) {
+    const head = document.getElementById('sd-head');
+    if (!head) return;
+    head.insertAdjacentHTML('afterend', `<div id="sd-url-row" style="display:flex;gap:6px;align-items:center;margin-bottom:12px">
+      <input class="inp" id="sd-url-inp" placeholder="genius, youtube or any link to an image / page with cover art" autocomplete="off" style="flex:1;min-width:0"
+        onkeydown="if(event.key==='Enter'){event.preventDefault();event.stopPropagation();_sdPullUrl('${sid}')}">
+      <button type="button" class="btn btn-fill mu-ripple" id="sd-url-go" onclick="_sdPullUrl('${sid}')">pull</button>
+      <button type="button" class="btn btn-out mu-ripple" onclick="document.getElementById('sd-url-row')?.remove()">×</button>
+    </div>`);
+  }
+  document.getElementById('sd-url-inp')?.focus();
+}
+async function _sdPullUrl(sid) {
+  const inp = document.getElementById('sd-url-inp'), btn = document.getElementById('sd-url-go');
+  const e = document.getElementById('sd-err');
+  const url = (inp?.value || '').trim();
+  if (!url) { inp?.focus(); return; }
+  if (e) e.style.display = 'none';
+  if (btn) { btn.disabled = true; btn.textContent = 'pulling...'; }
+  const r = await api('POST', `/api/songs/${sid}/cover-from-url`, {url});
+  if (btn) { btn.disabled = false; btn.textContent = 'pull'; }
+  if (r && r.ok) { document.getElementById('sd-url-row')?.remove(); await loadData(); rerenderCurrentView(); _sdRepaintCover(sid); return; }
+  if (e) { e.textContent = (r && r.error) || 'could not pull a cover from that link'; e.style.display = 'block'; e.scrollIntoView({block: 'nearest'}); }
+}
 const _SD_ICO_REVERT = '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/></svg>';
 async function _sdRevertCover(sid) {
   const r = await api('POST', `/api/songs/${sid}/cover-revert`);
@@ -30231,6 +30373,7 @@ function _sdCoverMenu(e, sid) {
   if (alb?.thumbnail) items.push({icon: _SD_ICO_DISC, label: "use album's cover", fn: () => _sdUseAlbumCover(sid)});
   if (song?.genius_id) items.push({icon: _SD_ICO_GENIUS, label: 'redownload from genius', fn: () => _sdCoverAction(sid, () => refreshSongCover(sid, 'genius'))});
   items.push({icon: _SD_ICO_YT, label: 'redownload from youtube music', fn: () => _sdCoverAction(sid, () => refreshSongCover(sid, 'ytm'))});
+  items.push({icon: _SD_ICO_LINK, label: 'pull from url', fn: () => _sdUrlRow(sid)});
   if (song?.cover_orig && String(song.cover_path || '').split(/[\\/]/).pop() !== song.cover_orig) items.push({icon: _SD_ICO_REVERT, label: 'revert to original cover', fn: () => _sdRevertCover(sid)});
   if (song?.cover_path) items.push({icon: _SD_ICO_TRASH, label: 'remove cover', fn: () => _sdCoverAction(sid, () => removeSongCover(sid))});
   showCtx(e, items);
