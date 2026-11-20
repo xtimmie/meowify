@@ -608,7 +608,8 @@ SELECT id, sync_id, title,
        songs.release_date AS release_date,
        songs.play_offset AS play_offset, songs.play_count AS play_real,
        songs.loudness_lufs AS loudness_auto, songs.loudness_user AS loudness_user,
-       (SELECT group_concat(role || char(31) || _disp_artist(name), char(30)) FROM (SELECT role, name FROM song_credits WHERE song_id = songs.id ORDER BY position)) AS credits
+       (SELECT group_concat(role || char(31) || _disp_artist(name), char(30)) FROM (SELECT role, name FROM song_credits WHERE song_id = songs.id ORDER BY position)) AS credits,
+       songs.cover_orig AS cover_orig
 FROM (SELECT songs.*,
              CASE WHEN songs.album_id IS NOT NULL
                        AND (SELECT COUNT(*) FROM album_tracks atc WHERE atc.album_id = songs.album_id) <= 1
@@ -624,7 +625,7 @@ FROM (SELECT songs.*,
 
 def _ensure_songs_display_view(c):
     row = c.execute("SELECT sql FROM sqlite_master WHERE type='view' AND name='songs_display'").fetchone()
-    if row and '_disp_album' in (row[0] or '') and 'atc.album_id = songs.album_id) <= 1' in (row[0] or '') and 'AS credits' in (row[0] or '') and '_disp_artist(name)' in (row[0] or '') and 'loudness_user' in (row[0] or '') and 'album_sort' in (row[0] or ''):
+    if row and '_disp_album' in (row[0] or '') and 'atc.album_id = songs.album_id) <= 1' in (row[0] or '') and 'AS credits' in (row[0] or '') and '_disp_artist(name)' in (row[0] or '') and 'loudness_user' in (row[0] or '') and 'album_sort' in (row[0] or '') and 'cover_orig' in (row[0] or ''):
         return
     c.execute("DROP VIEW IF EXISTS songs_display")
     c.execute(_SONGS_DISPLAY_SQL)
@@ -1193,6 +1194,9 @@ def init_db():
             c.execute("ALTER TABLE songs ADD COLUMN spotify_url TEXT")
         if 'release_date' not in _mv_cols:
             c.execute("ALTER TABLE songs ADD COLUMN release_date TEXT")
+        # file name (inside the covers dir) of the cover the song had before any override, see _set_song_cover
+        if 'cover_orig' not in _mv_cols:
+            c.execute("ALTER TABLE songs ADD COLUMN cover_orig TEXT")
         _av_new = False
         for _avc in ('audio_available', 'cover_available'):
             if _avc not in _mv_cols:
@@ -2487,6 +2491,7 @@ def cleanup_duplicate_covers():
             with db() as c:
                 for old in discard:
                     c.execute("UPDATE songs SET cover_path=? WHERE cover_path=?", (keep, old))
+                    c.execute("UPDATE songs SET cover_orig=? WHERE cover_orig=?", (Path(keep).name, Path(old).name))
                     c.execute("UPDATE albums SET cover_path=? WHERE cover_path=?", (keep, old))
             # delete redundant files - DB already remapped so refcount will be 0
             for old in discard:
@@ -4485,6 +4490,11 @@ def _genius_write(sid, song_data, token, skip_title=False, album_id_hint=None, c
                 (sid, g_genius_id, album_id))
         # display columns (title/artist/featuring/album/release_date) are no longer written here,
         # resolve_song rebuilds them from the raw layers right after this block
+        if cov:
+            # genius is about to replace the cover: keep the one the song has now as the original (first time only)
+            _cc = c.execute("SELECT cover_path, cover_orig FROM songs WHERE id=?", (sid,)).fetchone()
+            if _cc and _cc[0] and not _cc[1] and _cc[0] != cov:
+                c.execute("UPDATE songs SET cover_orig=? WHERE id=?", (Path(_cc[0]).name, sid))
         _mv_old = (c.execute("SELECT mv_video_id FROM songs WHERE id=?", (sid,)).fetchone() or [None])[0]
         c.execute("""UPDATE songs SET cover_path=COALESCE(?,cover_path), album_id=COALESCE(?,album_id),
                      genius_id=?, modified_at=?,
@@ -5711,6 +5721,9 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                     "album_id=CASE WHEN ? IS NULL AND COALESCE(genius_id,'')='' THEN NULL ELSE COALESCE(?,album_id) END,track_num=?,featuring_artists=COALESCE(NULLIF(?,''),(SELECT featuring_artists FROM songs WHERE id=?)) WHERE id=?",
                     (title, artist, album, meta['duration'], str(dest), cov,
                      src_name, now, album_id, album_id, track_num, _yt_featuring or '', sid, sid))
+            # the cover that came with the download is the original, whatever genius put there in parallel
+            if cov:
+                c.execute("UPDATE songs SET cover_orig=? WHERE id=?", (Path(cov).name, sid))
             # store the video id we actually downloaded, overrides whatever enrichment guessed
             _dl_vid = info.get('id') or ''
             if src_name in ('youtube', 'youtube_video') and 'youtube' in _ie_key and re.fullmatch(r'[A-Za-z0-9_-]{11}', _dl_vid):
@@ -5903,6 +5916,18 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
         if _acquired_batch:
             _batch_release()
 # ── cover helpers ──────────────────────────────────────────────────────────────
+def _set_song_cover(c, sid, new_path):
+    """every manual / refresh cover change goes through here. the cover the song had before is kept as cover_orig
+    (file name in the covers dir, so it survives sync between platforms), only the first time so the real original
+    never gets replaced by a later override"""
+    row = c.execute("SELECT cover_path, cover_orig FROM songs WHERE id=?", (sid,)).fetchone()
+    if not row:
+        return
+    cur, orig = row[0], row[1]
+    if not orig and cur and cur != new_path:
+        orig = Path(cur).name
+    c.execute("UPDATE songs SET cover_path=?, cover_orig=?, modified_at=? WHERE id=?", (new_path, orig, int(time.time()), sid))
+
 def _cover_refcount(cover_path, exclude_song_id=None):
     """return total DB references to cover_path across songs + albums"""
     if not cover_path:
@@ -5916,7 +5941,11 @@ def _cover_refcount(cover_path, exclude_song_id=None):
             "SELECT COUNT(*) FROM albums WHERE cover_path=?",
             (cover_path,)
         ).fetchone()[0]
-    return song_refs + album_refs
+        orig_refs = c.execute(
+            "SELECT COUNT(*) FROM songs WHERE cover_orig=? AND id!=?",
+            (Path(cover_path).name, exclude_song_id or '')
+        ).fetchone()[0]
+    return song_refs + album_refs + orig_refs
 
 def _safe_remove_cover(cover_path, exclude_song_id=None):
     """delete cover file only when no other DB row references it"""
@@ -10466,6 +10495,7 @@ def _dbx_merge_db(local_path, remote_path):
                         f'mv_video_id=COALESCE(excluded.mv_video_id, songs.mv_video_id), '
                         f'{"mv_url=COALESCE(excluded.mv_url, songs.mv_url), " if "mv_url" in cols else ""}'\
                         f'{"spotify_url=COALESCE(excluded.spotify_url, songs.spotify_url), " if "spotify_url" in cols else ""}'\
+                        f'{"cover_orig=COALESCE(songs.cover_orig, excluded.cover_orig), " if "cover_orig" in cols else ""}'\
                         f'{"queue_skip=excluded.queue_skip, " if "queue_skip" in cols else ""}'\
                         f'modified_at=excluded.modified_at '
                         f'WHERE excluded.modified_at IS NOT NULL '
@@ -15294,7 +15324,7 @@ def api_song_cover_upload(sid):
         if not row:
             return jsonify({'error': 'not found'}), 404
         cov = write_cover(sid, data)
-        c.execute("UPDATE songs SET cover_path=?, modified_at=? WHERE id=?", (cov, int(time.time()), sid))
+        _set_song_cover(c, sid, cov)
     return jsonify({'ok': True, 'cover_path': cov})
 
 # ── drag songs out of the window as real files ──
@@ -15731,7 +15761,7 @@ def api_song_cover_from_album(sid):
         row = c.execute("SELECT a.cover_path FROM songs s JOIN albums a ON a.id = s.album_id WHERE s.id=?", (sid,)).fetchone()
         if not row or not row[0] or not os.path.isfile(row[0]):
             return jsonify({'error': "this song's album has no cover"}), 400
-        c.execute("UPDATE songs SET cover_path=?, modified_at=? WHERE id=?", (row[0], int(time.time()), sid))
+        _set_song_cover(c, sid, row[0])
     return jsonify({'ok': True})
 
 @app.route('/api/songs/<sid>/cover-remove', methods=['POST'])
@@ -15740,7 +15770,20 @@ def api_song_cover_remove(sid):
         row = c.execute("SELECT id FROM songs WHERE id=?", (sid,)).fetchone()
         if not row:
             return jsonify({'error': 'not found'}), 404
-        c.execute("UPDATE songs SET cover_path=NULL, modified_at=? WHERE id=?", (int(time.time()), sid))
+        _set_song_cover(c, sid, None)
+    return jsonify({'ok': True})
+
+@app.route('/api/songs/<sid>/cover-revert', methods=['POST'])
+def api_song_cover_revert(sid):
+    """put the original cover back (cover_orig stays, so any later override can be reverted again)"""
+    with db() as c:
+        row = c.execute("SELECT cover_orig FROM songs WHERE id=?", (sid,)).fetchone()
+        if not row:
+            return jsonify({'error': 'not found'}), 404
+        p = (cdir() / row[0]) if row[0] else None
+        if not p or not p.is_file():
+            return jsonify({'error': 'no original cover stored for this song'}), 400
+        c.execute("UPDATE songs SET cover_path=?, modified_at=? WHERE id=?", (str(p), int(time.time()), sid))
     return jsonify({'ok': True})
 
 @app.route('/api/songs/<sid>/ytm-refresh', methods=['POST'])
@@ -15782,7 +15825,7 @@ def api_song_genius_cover_refresh(sid):
         with urllib.request.urlopen(cover_url, timeout=10) as r:
             cov = write_cover(sid, r.read())
         with db() as c:
-            c.execute("UPDATE songs SET cover_path=?, modified_at=? WHERE id=?", (cov, int(time.time()), sid))
+            _set_song_cover(c, sid, cov)
     except Exception as e:
         return jsonify({'error': str(e)[:200]}), 500
     return jsonify({'ok': True, 'cover_path': cov})
@@ -15812,7 +15855,7 @@ def api_song_ytm_cover_refresh(sid):
         with urllib.request.urlopen(thumb_url, timeout=10) as r:
             cov = write_cover(sid, r.read())
         with db() as c:
-            c.execute("UPDATE songs SET cover_path=?, modified_at=? WHERE id=?", (cov, int(time.time()), sid))
+            _set_song_cover(c, sid, cov)
     except Exception as e:
         return jsonify({'error': str(e)[:200]}), 500
     return jsonify({'ok': True, 'cover_path': cov})
@@ -30166,6 +30209,13 @@ async function _sdUseAlbumCover(sid) {
   const e = document.getElementById('sd-err');
   if (e) { e.textContent = (r && r.error) || 'could not use the album cover'; e.style.display = 'block'; e.scrollIntoView({block: 'nearest'}); }
 }
+const _SD_ICO_REVERT = '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/></svg>';
+async function _sdRevertCover(sid) {
+  const r = await api('POST', `/api/songs/${sid}/cover-revert`);
+  if (r && r.ok) { await loadData(); rerenderCurrentView(); _sdRepaintCover(sid); return; }
+  const e = document.getElementById('sd-err');
+  if (e) { e.textContent = (r && r.error) || 'could not revert the cover'; e.style.display = 'block'; e.scrollIntoView({block: 'nearest'}); }
+}
 // the cover cell is made exactly as tall as the title + artist fields next to it, so it is a perfect square
 function _sdFitHead() {
   const head = document.getElementById('sd-head');
@@ -30181,6 +30231,7 @@ function _sdCoverMenu(e, sid) {
   if (alb?.thumbnail) items.push({icon: _SD_ICO_DISC, label: "use album's cover", fn: () => _sdUseAlbumCover(sid)});
   if (song?.genius_id) items.push({icon: _SD_ICO_GENIUS, label: 'redownload from genius', fn: () => _sdCoverAction(sid, () => refreshSongCover(sid, 'genius'))});
   items.push({icon: _SD_ICO_YT, label: 'redownload from youtube music', fn: () => _sdCoverAction(sid, () => refreshSongCover(sid, 'ytm'))});
+  if (song?.cover_orig && String(song.cover_path || '').split(/[\\/]/).pop() !== song.cover_orig) items.push({icon: _SD_ICO_REVERT, label: 'revert to original cover', fn: () => _sdRevertCover(sid)});
   if (song?.cover_path) items.push({icon: _SD_ICO_TRASH, label: 'remove cover', fn: () => _sdCoverAction(sid, () => removeSongCover(sid))});
   showCtx(e, items);
 }
