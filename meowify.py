@@ -16946,7 +16946,7 @@ body.design-glassy .lye .lye-top{background:transparent}
 body.design-glassy :is(.song-row,.song-row-mobile).drag-lifted{background:color-mix(in oklch,var(--color-surface-container-highest) calc(42% * var(--glass-a,1)),transparent)!important;backdrop-filter:blur(calc(16px * var(--glass-b,1))) saturate(1.6);-webkit-backdrop-filter:blur(calc(16px * var(--glass-b,1))) saturate(1.6);box-shadow:0 8px 32px rgba(0,0,0,.28),0 0 0 1px var(--glass-border-hi) inset}
 body.design-glassy :is(.song-row,.song-row-mobile).drag-lifted.drag-follow{box-shadow:0 0 0 1px var(--glass-border-hi) inset}
 @keyframes meowRowIn{from{opacity:0;transform:translateY(-10px) scale(.985)}to{opacity:1;transform:none}}
-.song-row.row-enter,.song-row-mobile.row-enter{animation:meowRowIn .38s cubic-bezier(.2,.9,.3,1.1) backwards}
+.song-row.row-enter,.song-row-mobile.row-enter{animation:meowRowIn .45s cubic-bezier(.25,1.4,.45,1) backwards}
 .song-row{
   display:grid;
   grid-template-columns:var(--song-table-tpl);
@@ -34759,7 +34759,7 @@ class VirtualList {
       next.set(ni, el);
       if (ni !== i) {
         _reindexRow(el, ni);
-        el.style.transition = instant ? '' : 'top .32s cubic-bezier(.2,0,0,1)';
+        el.style.transition = instant ? '' : 'top .42s cubic-bezier(.25,1.4,.45,1)';
         el.style.top = this._top(ni) + 'px';
       }
     }
