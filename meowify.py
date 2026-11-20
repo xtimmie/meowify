@@ -37598,14 +37598,11 @@ function onSpPlSelect(val) {
       '<div class="dz-inner">' +
         '<div class="dz-ico">' +
           '<svg viewBox="0 0 64 64" width="96" height="96" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" style="overflow:visible">' +
-            '<path d="M12 50a4 4 0 0 0 4 4H48a4 4 0 0 0 4-4"/>' +
-            '<line class="dz-side" x1="12" y1="50" x2="12" y2="42" stroke-linecap="butt"/>' +
-            '<line class="dz-side" x1="52" y1="50" x2="52" y2="42" stroke-linecap="butt"/>' +
-            '<circle class="dz-cap" cx="12" cy="42" r="2" fill="currentColor" stroke="none"/>' +
-            '<circle class="dz-cap" cx="52" cy="42" r="2" fill="currentColor" stroke="none"/>' +
-            '<line class="dz-shaft" x1="32" y1="14" x2="32" y2="40" stroke-linecap="butt"/>' +
-            '<circle cx="32" cy="40" r="2" fill="currentColor" stroke="none"/>' +
+            '<path d="M12 42V50a4 4 0 0 0 4 4H48a4 4 0 0 0 4-4V42"/>' +
+            '<g class="dz-arrow">' +
+            '<line class="dz-shaft" x1="32" y1="14" x2="32" y2="40"/>' +
             '<path class="dz-head" d="M22 24L32 14L42 24"/>' +
+            '</g>' +
           '</svg>' +
         '</div>' +
         '<div class="dz-t">drop file to import song</div>' +
