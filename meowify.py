@@ -37664,6 +37664,7 @@ function onSpPlSelect(val) {
     if (el) el.classList.remove('on');
   }
   document.addEventListener('dragstart', () => { internal = true; }, true);
+  document.addEventListener('pointermove', () => { internal = false; }, true);
   document.addEventListener('dragend', () => { internal = false; hide(); }, true);
   document.addEventListener('dragover', e => {
     if (!isFileDrag(e) || blocked()) return;
