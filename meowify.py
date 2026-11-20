@@ -24844,7 +24844,7 @@ function renderLibrary(){
       S._vlist.softUpdate(songs, {cols: _cols, template: buildGridTemplate(_cols), view: 'library'});
       // rebuild header in case cols changed (hide/show)
       const _hdr = document.querySelector('#vc .song-table .list-header');
-      if (_hdr) _hdr.innerHTML = buildHeaderCells(_cols);
+      if (_hdr && !window._softData) _hdr.innerHTML = buildHeaderCells(_cols);
     } else {
       if (S._vlist) { S._vlist.destroy(); S._vlist = null; }
       const _vc = document.getElementById('vc');
@@ -31929,13 +31929,19 @@ function _toggleDbxCatExpand(cat) {
   }
 })();
 
-let _dbxBgSeen = null, _dbxBgBusy = false;
+let _dbxBgSeen = null, _dbxBgBusy = false, _dbxFastT = 0, _dbxPollT = 0;
 async function _dbxBgTick() {
   if (document.hidden || !CFG.dropbox_sync_enabled) return;
   let s;
   try { s = await fetch('/api/dropbox/status').then(r => r.json()); } catch { return; }
   if (!s || !s.enabled) return;
-  if (s.syncing || s.auto) { _dbxBgBusy = true; _pollSyncDownloads(); return; }
+  if (s.syncing || s.auto) {
+    _dbxBgBusy = true;
+    if (Date.now() - _dbxPollT > 10000) { _dbxPollT = Date.now(); _pollSyncDownloads(); }
+    clearTimeout(_dbxFastT);
+    _dbxFastT = setTimeout(_dbxBgTick, 2000);
+    return;
+  }
   const ls = s.last_sync || 0;
   if (_dbxBgSeen === null) { _dbxBgSeen = ls; if (!_dbxBgBusy) return; }
   if (ls === _dbxBgSeen && !_dbxBgBusy) return;
@@ -31948,6 +31954,13 @@ async function _dbxBgTick() {
 setInterval(_dbxBgTick, 12000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) _dbxBgTick(); });
 
+function _libUnchanged(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || JSON.stringify(a[i]) !== JSON.stringify(b[i])) return false;
+  }
+  return true;
+}
 let _afterSyncBusy = false, _afterSyncAgain = false;
 async function _refreshAfterSync() {
   if (_afterSyncBusy) { _afterSyncAgain = true; return; }
@@ -31956,7 +31969,9 @@ async function _refreshAfterSync() {
     do {
       _afterSyncAgain = false;
       const _act = (S.view === 'playlist' && S.activePid) ? S.activePid : null;
+      const _libBefore = S.library, _plBefore = JSON.stringify(S.playlists), _albBefore = JSON.stringify(S.albums);
       await loadData();
+      const _libSame = _libUnchanged(_libBefore, S.library) && _plBefore === JSON.stringify(S.playlists) && _albBefore === JSON.stringify(S.albums);
       // playlist membership edits arrive through sync too, loadData only drops caches of deleted playlists/songs
       for (const id of Object.keys(S.plSongs)) if (id !== _act) delete S.plSongs[id];
       let _plChanged = false;
@@ -31966,11 +31981,11 @@ async function _refreshAfterSync() {
         if (Array.isArray(_fresh)) { S.plSongs[_act] = _fresh; _plChanged = JSON.stringify(_fresh) !== _old; }
       }
       const _stillPl = _act && S.view === 'playlist' && S.activePid === _act;
-      if (!(_stillPl && !_plChanged)) {
+      if (!(_stillPl && !_plChanged) && !(_libSame && S.view === 'library')) {
         const _vc = document.getElementById('vc');
         const _st = _vc ? _vc.scrollTop : 0;
         if (S.view === 'artist' && S.activeArtid) await renderArtistPage(S.activeArtid, false, true);
-        else rerenderCurrentView();
+        else { window._softData = true; try { rerenderCurrentView(); } finally { window._softData = false; } }
         if (_vc && S.view !== 'library') requestAnimationFrame(() => { _vc.scrollTop = _st; });
       }
       _plPrefetch();
@@ -34613,6 +34628,7 @@ class VirtualList {
   }
 
   softUpdate(songs, opts) {
+    const _old = this.songs;
     this.songs = songs;
     if (opts) this.opts = opts;
     S.viewSongs = [...songs];
@@ -34620,7 +34636,11 @@ class VirtualList {
     const table = this.container.closest('.song-table');
     if (table && this.opts.cols) { _fitColsToWidth(this.opts.cols, _getAvailableTableW()); applyColVars(this.opts.cols, table); }
     if (!this._probed) return;
-    for (const i of [...this._nodes.keys()]) this.refreshRow(i);
+    const _only = window._softData === true;
+    for (const i of [...this._nodes.keys()]) {
+      if (_only && _old[i] && songs[i] && _old[i].id === songs[i].id && JSON.stringify(_old[i]) === JSON.stringify(songs[i])) continue;
+      this.refreshRow(i);
+    }
   }
 
   applyDiff(songs, opts) {
