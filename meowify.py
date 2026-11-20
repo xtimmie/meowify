@@ -37610,13 +37610,57 @@ function onSpPlSelect(val) {
       '</div>';
     document.body.appendChild(el);
   }
+  const REST_Y = 14, START_Y = 31, WING = 14.142, TH0 = Math.PI / 4;
+  const reduced = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  let raf = 0, playT = 0, arrow = null, shaft = null, head = null;
+  // arrow state: apex height y, fin angle th (fins are rigid, length fixed, only the angle changes), a = opacity
+  function paint(y, th, a) {
+    const dx = WING * Math.sin(th), dy = WING * Math.cos(th);
+    shaft.setAttribute('y1', y.toFixed(2));
+    head.setAttribute('d', 'M' + (32 - dx).toFixed(2) + ' ' + (y + dy).toFixed(2) + 'L32 ' + y.toFixed(2) + 'L' + (32 + dx).toFixed(2) + ' ' + (y + dy).toFixed(2));
+    arrow.style.opacity = a;
+  }
+  // one shot entrance: the arrow shoots up out of the tray on a damped spring (the shaft stretches behind it),
+  // overshoots the rest height and falls back. while it moves down the fins get folded in by drag, then their own
+  // faster spring releases them past rest and they settle
+  function play() {
+    cancelAnimationFrame(raf);
+    if (reduced()) { paint(REST_Y, TH0, 1); return; }
+    const W = 32, Z = .38, WW = 60, WZ = .3;
+    let y = START_Y, vy = -80, th = TH0, vth = 0, t0 = 0, last = 0;
+    const step = now => {
+      if (!t0) t0 = last = now;
+      const dt = Math.min((now - last) / 1000, 1 / 30);
+      last = now;
+      const n = Math.max(1, Math.ceil(dt / .004)), h = dt / n;
+      for (let i = 0; i < n; i++) {
+        vy += (-W * W * (y - REST_Y) - 2 * Z * W * vy) * h;
+        y += vy * h;
+        const tgt = TH0 - Math.max(-.03, Math.min(.2, vy * .0022));
+        vth += (-WW * WW * (th - tgt) - 2 * WZ * WW * vth) * h;
+        th += vth * h;
+      }
+      const age = now - t0;
+      const settled = age > 250 && Math.abs(y - REST_Y) < .05 && Math.abs(vy) < 2 && Math.abs(th - TH0) < .005 && Math.abs(vth) < .05;
+      if (settled || age > 1200) { paint(REST_Y, TH0, 1); return; }
+      paint(y, th, Math.min(1, age / 70));
+      raf = requestAnimationFrame(step);
+    };
+    paint(START_Y, TH0, 0);
+    raf = requestAnimationFrame(step);
+  }
   function show() {
     if (!el) build();
-    // force a reflow when (re)opening so the arrow loop always restarts from frame 0
-    if (!el.classList.contains('on')) { void el.offsetWidth; el.classList.add('on'); }
+    if (el.classList.contains('on')) return;
+    arrow = el.querySelector('.dz-arrow'); shaft = el.querySelector('.dz-shaft'); head = el.querySelector('.dz-head');
+    paint(START_Y, TH0, 0);
+    void el.offsetWidth;
+    el.classList.add('on');
+    clearTimeout(playT);
+    playT = setTimeout(play, 110);
   }
   function hide() {
-    clearTimeout(hideT);
+    clearTimeout(hideT); clearTimeout(playT); cancelAnimationFrame(raf);
     if (el) el.classList.remove('on');
   }
   document.addEventListener('dragstart', () => { internal = true; }, true);
