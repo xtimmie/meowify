@@ -24230,10 +24230,14 @@ function updateHighlights() {
   const curId = S.cur?.id || null;
   const playing = S.isPlaying;
 
-  // fast path: nothing changed
+  // fast path: nothing changed (and the rendered rows still carry the state)
   if (curId === _lastHighlightId && playing === _lastHighlightPlaying) {
-    _queueRenderSoon();
-    return;
+    let _hlOk = true;
+    if (curId) for (const r of _regGet(curId)) { if (!r.classList.contains('playing') || r.classList.contains('paused') === playing) { _hlOk = false; break; } }
+    if (_hlOk) {
+      _queueRenderSoon();
+      return;
+    }
   }
 
   // un-highlight previous
