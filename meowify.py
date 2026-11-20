@@ -37698,6 +37698,8 @@ async function handleFiles(input) {
   const r = await fetch('/api/import', {method:'POST', body:fd});
   const j = await r.json();
   if (j.error) { alert(j.error); return; }
+  const _n = (j.imported || []).length;
+  _showSyncToast(_n ? (_n === 1 ? 'song imported' : _n + ' songs imported') + (input.skipped ? ', ' + input.skipped + ' skipped (wrong file type)' : '') : 'could not import');
   if (j.imported) {
     for (const r of j.imported) {
       await checkAndHandleDuplicate(r.song_id);
