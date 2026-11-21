@@ -22883,6 +22883,7 @@ function _prefetchMvForSongImpl(song) {
       S.qi = _gi; S.cur = S.queue[_gi]; song = S.cur;
     }
     if (!song) return;
+    if (LIVE.on && !LIVE.applying) LIVE.floor = Math.max(LIVE.floor, _liveNow());
     _playLock = true;
     // _forcePlay=true  → always play (auto-advance, explicit click)
     // _forcePlay=false → keep current S.isPlaying (switch while paused stays paused)
@@ -23263,6 +23264,7 @@ function _mvOnSettingChange() {
 async function togglePlay() {
   _lastHighlightId = null; // force updateHighlights to re-scan on next call
   if (S.ghost) _liveTakeover(); // live sync: play on a ghost device = switch playback here, the normal branch below starts it
+  else if (LIVE.on) LIVE.floor = Math.max(LIVE.floor, _liveNow());
   _enqueueCmd(async () => {
     try {
       if (!S.cur && !engine.hasPaused) return;
@@ -31845,7 +31847,8 @@ async function _liveSettle(song, pos, dur, produce, ghost, d, rcv) {
 async function _liveApply(pk) {
   const d = pk.doc;
   if (!d || !S.library.length) return;
-  if (d.ts && d.ts < LIVE.floor) return; // older than our own takeover click
+  if (!S.ghost) { const _w0 = Date.now(); while ((_cmdRunning || _cmdQueue.length) && Date.now() - _w0 < 4000) await _liveSleep(40); }
+  if (d.ts && d.ts < LIVE.floor) return; // older than our own last local action (takeover, play, pause, song change)
   LIVE.applying = true;
   try {
     const rcv = Date.now();
