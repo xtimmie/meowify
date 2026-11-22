@@ -371,6 +371,11 @@ def _akey(s):
     t = ''.join(ch for ch in str(s) if _ud.category(ch) != 'Cf')
     return re.sub(r'\s+', ' ', t).strip().lower()
 
+def _akey_clean(s):
+    """name without invisible format characters (genius puts U+200E in some artist names), case kept"""
+    import unicodedata as _ud
+    return ''.join(ch for ch in str(s or '') if _ud.category(ch) != 'Cf').strip()
+
 def _art_map_refresh(force=False):
     if not force and _ART_STATE['t'] and time.monotonic() - _ART_STATE['t'] < 3.0:
         return
@@ -444,6 +449,10 @@ def _art_cluster_build(cn):
         ra, rb = _find(a), _find(b)
         if ra != rb:
             par[ra] = rb
+    # rows that only differ by invisible characters / case are the same artist (names like "<U+200E>xad" come from genius)
+    for _ids in by_key.values():
+        for _o in _ids[1:]:
+            _union(_ids[0], _o)
     claim = {}
     for rid, (name, lst, ts, n) in info.items():
         for a in lst:
@@ -3718,12 +3727,17 @@ _STATS_LIB_MATCH_MIN = 0.88  # min score to treat a song_stats row as "the same 
 def _norm_artist(s):
     """normalize artist name for fuzzy comparison - strips features, punct, extra spaces"""
     if not s: return ''
+    _raw = s
     s = re.split(r',\s*', s)[0]                          # first artist only
     s = re.sub(r'\s*[\(\[](feat|ft|featuring|with)[^\)\]]*[\)\]]', '', s, flags=re.I)
     s = re.sub(r'\s+(feat|ft|featuring)\.?\s+.*', '', s, flags=re.I)
-    s = re.sub(r"[^a-z0-9 ]", '', s.lower())             # drop all punctuation ($ & etc.)
+    import unicodedata as _ud
+    s = s.lower().replace('ł', 'l').replace('đ', 'd').replace('ø', 'o')
+    s = ''.join(ch for ch in _ud.normalize('NFKD', s) if not _ud.combining(ch))   # ą ę ó ż ... keep their base letter instead of vanishing
+    s = re.sub(r"[^a-z0-9 ]", '', s)                     # drop all punctuation ($ & etc.)
     s = re.sub(r'\s+', ' ', s).strip()
-    return s
+    # a name made only of symbols / non latin letters must not turn into '' (that switches the artist check off completely)
+    return s or re.sub(r'\s+', ' ', re.split(r',\s*', _raw)[0].lower()).strip()
 
 def _genius_scrape_song_id(url):
     import urllib.request
@@ -3758,7 +3772,16 @@ def _genius_resolve(title, artist, token, genius_song_id=None, limit=5):
         _sa_alts = [x for x in (_norm_artist(a) for a in _sa_alt_raw) if x and x != _sa]
 
         def _a_sim(g, f):
-            return max([f(g, _sa)] + [f(g, x) for x in _sa_alts])
+            def _one(x):
+                sc = f(g, x)
+                n = len(x.replace(' ', ''))
+                # short names have too few letters for a fuzzy ratio to mean anything (xad vs xan = 0.67), so they have to be (nearly) exact
+                if n <= 5 and sc < 0.99:
+                    return sc * 0.5
+                if n <= 8 and sc < 0.85:
+                    return sc * 0.75
+                return sc
+            return max([_one(_sa)] + [_one(x) for x in _sa_alts])
         confidence = 0.0
         candidates = []
 
@@ -4215,7 +4238,7 @@ def _rebuild_song_credits(sid, data):
     """song_credits is a derived index of the raw genius blob, rebuilt every resolve"""
     rows, seen = [], set()
     def add(role, name, pos):
-        name = (name or '').strip()
+        name = _akey_clean(name)
         if not role or not name or (role, name.lower()) in seen:
             return
         seen.add((role, name.lower())); rows.append((role, name, pos))
@@ -4249,10 +4272,10 @@ def _rebuild_song_credits(sid, data):
             return
         amap = {}
         for _aid, _an in c.execute("SELECT id, name FROM artists").fetchall():
-            amap.setdefault((_an or '').lower(), _aid)
+            amap.setdefault(_akey(_an), _aid)
         for role, name, pos in rows:
             c.execute("INSERT OR IGNORE INTO song_credits (song_id, role, name, artist_id, position) VALUES (?,?,?,?,?)",
-                      (sid, role, name, amap.get(name.lower()), pos))
+                      (sid, role, name, amap.get(_akey(name)), pos))
 
 _resolve_lock = threading.RLock()
 
@@ -37901,7 +37924,7 @@ function onSpPlSelect(val) {
   function play() {
     cancelAnimationFrame(raf);
     if (reduced()) { paint(REST_Y, TH0, 1); return; }
-    const W = 24, Z = .38, WW = 60, WZ = .3;
+    const W = 16, Z = .38, WW = 60, WZ = .3;
     let y = START_Y, vy = -80, th = TH0, vth = 0, t0 = 0, last = 0;
     const step = now => {
       if (!t0) t0 = last = now;
