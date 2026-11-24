@@ -4553,11 +4553,26 @@ def _genius_write(sid, song_data, token, skip_title=False, album_id_hint=None, c
             yt_primary_names = _split_artists(_ytv[0] or '')
             yt_feat_names = _split_artists(_ytv[1] or '')
             pairs = []
-            if g_primary_name and yt_primary_names:
+            _yt_all = {_akey(x) for x in yt_primary_names + yt_feat_names}
+            _g_all = {_akey(x) for x in [g_primary_name] + g_feat_names if x}
+            # two names credited on the same song are two people, never aliases of each other
+            if g_primary_name and yt_primary_names and _akey(g_primary_name) not in _yt_all and _akey(yt_primary_names[0]) not in _g_all:
                 pairs.append((g_primary_name, yt_primary_names[0]))
-            for i, gn in enumerate(g_feat_names):
-                if i < len(yt_feat_names):
-                    pairs.append((gn, yt_feat_names[i]))
+            # feats are paired by name, not by position, and only when the names actually look alike
+            _used = set()
+            for gn in g_feat_names:
+                if _akey(gn) in _yt_all:
+                    continue
+                best, best_sc = None, 0.0
+                for yn in yt_feat_names:
+                    if yn in _used or _akey(yn) in _g_all:
+                        continue
+                    sc = max(_fuzzy(_akey(gn), _akey(yn)), _fuzzy_tokens(_akey(gn), _akey(yn)))
+                    if sc > best_sc:
+                        best, best_sc = yn, sc
+                if best and best_sc >= (0.85 if len(_akey(gn).replace(' ', '')) <= 5 else 0.6):
+                    _used.add(best)
+                    pairs.append((gn, best))
             if pairs:
                 with db() as c:
                     for genius_name, yt_name in pairs:
@@ -17205,7 +17220,7 @@ body.design-glassy .cover-lightbox-zoom-bar span{color:rgba(255,255,255,.6);}
 .lyr-eng .lrc-line.active{transform:none}
 .lyr-eng .lyrics-resync{position:absolute;left:0;right:0;bottom:calc(var(--bar-h) + 14px);z-index:3;transform:translateY(8px) scale(.92);transition:opacity var(--dur-3) cubic-bezier(.2,1,.5,1),transform var(--dur-4) cubic-bezier(.34,1.56,.64,1)}
 .lyr-eng .lyrics-resync.on{transform:none}
-.lyr-thumb{position:absolute;right:0;top:0;width:var(--lyr-sbw,8px);border-radius:var(--radius-full);background:var(--lyr-sbc,rgba(255,255,255,.25));opacity:0;pointer-events:none;z-index:3;will-change:transform;transition:opacity var(--dur-3),filter var(--dur-2)}
+.lyr-thumb{position:absolute;right:0;top:0;width:var(--lyr-sbw,8px);corner-shape:round;border-radius:var(--radius-full);background:var(--lyr-sbc,rgba(255,255,255,.25));opacity:0;pointer-events:none;z-index:3;will-change:transform;transition:opacity var(--dur-3),filter var(--dur-2)}
 .lyr-thumb::before{content:'';position:absolute;inset:0 -8px}
 .lyr-thumb.on{opacity:1;pointer-events:auto}
 .lyr-thumb:hover,.lyr-thumb.drag{filter:brightness(1.6)}
