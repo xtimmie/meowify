@@ -18296,6 +18296,9 @@ body.nav-back-on #app:not(.mobile) .set-pc-tab .set-head{display:none}
   visibility:hidden;transition:opacity var(--dur-3,.2s) ease,visibility 0s var(--dur-3,.2s);
 }
 #modal-overlay.open{opacity:1;pointer-events:auto;visibility:visible;transition-delay:0s}
+/* menus opened from inside a popup (cover options in the song editor) have to sit above the popup overlay */
+body:has(#modal-overlay.open) #ctx.on{z-index:2000!important}
+body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!important}
 /* drag-in import overlay */
 #dz{position:fixed;inset:0;z-index:99990;display:flex;align-items:center;justify-content:center;pointer-events:none;visibility:hidden;opacity:0;
   background:color-mix(in oklch,var(--color-scrim,#000) 0%,transparent);
