@@ -974,6 +974,19 @@ def _backup_pre_migrate():
     except Exception as e:
         _log_backup.warning(f'[snapshot] pre-migrate check failed: {e}')
 
+def _heal_song_track_nums(c, album_id=None):
+    """songs.track_num follows the album_tracks number (the one the library shows). modified_at is bumped so sync carries it to other devices.
+    only touches songs where the two disagree, so running it again changes nothing"""
+    sel = ("SELECT at.track_num FROM album_tracks at WHERE at.song_id = songs.id AND at.album_id = songs.album_id "
+           "ORDER BY at.id LIMIT 1")
+    sql = (f"UPDATE songs SET track_num = ({sel}), modified_at = ? "
+           f"WHERE ({sel}) > 0 AND COALESCE(track_num, 0) != ({sel})")
+    args = [int(time.time())]
+    if album_id:
+        sql += " AND album_id = ?"
+        args.append(album_id)
+    return c.execute(sql, args).rowcount
+
 def init_db():
     _backup_pre_migrate()
     with db() as c:
@@ -1518,6 +1531,10 @@ def init_db():
             )
             WHERE (track_num = 0 OR track_num IS NULL)
               AND EXISTS (SELECT 1 FROM album_tracks at2 WHERE at2.song_id = songs.id AND at2.track_num > 0)
+        """)
+        # songs whose number drifted from the album tracklist (album_tracks was refreshed, songs.track_num was not)
+        _heal_song_track_nums(c)
+        c.execute("""SELECT 1
         """)
 
 
@@ -4527,6 +4544,8 @@ def _genius_write(sid, song_data, token, skip_title=False, album_id_hint=None, c
                      WHERE id=?""",
             (cov, album_id, g_genius_id, int(time.time()), g_media_audio_vid,
              g_mv_video_id, g_mv_video_id, g_mv_video_id, _mv_canon_url(g_mv_video_id), sid))
+        if album_id:
+            _heal_song_track_nums(c, album_id)
         if g_mv_video_id and g_mv_video_id != _mv_old:
             _mv_invalidate(sid)  # genius knows the official video better than a saved one, it replaces it and the offset gets re-aligned
         frow = c.execute("SELECT file_path, album FROM songs WHERE id=?", (sid,)).fetchone()
