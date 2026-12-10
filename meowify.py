@@ -18761,13 +18761,24 @@ body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!impo
   width:100%;aspect-ratio:1;object-fit:cover;
   border-radius:var(--radius-md);background:var(--color-surface-container-high);
 }
-.hm-panel{margin-bottom:24px}
-.hm-head,.hm-all,.hm-edit{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font:var(--type-body-large,var(--type-body-medium))}
-.hm-all,.hm-edit{padding:14px 16px;border-radius:var(--radius-lg);background:var(--color-surface-container)}
-.hm-all{cursor:pointer;margin-bottom:24px}
-.hm-edit span{margin-right:auto}
-.hm-shelf{display:flex;gap:12px;overflow-x:auto;padding-bottom:8px}
-.hm-shelf>.hm-card{flex:0 0 150px}
+.hm-wrap{display:flex;flex-wrap:wrap;gap:12px;padding:12px 0}
+.hm-panel{position:relative;display:flex;flex-direction:column;min-width:min(280px,100%);padding:10px;border-radius:var(--radius-lg);background:var(--color-surface-container)}
+.hm-head{display:flex;justify-content:space-between;align-items:center;padding:0 8px;font:var(--type-body-large,var(--type-body-medium))}
+.hm-dots{background:none;border:0;color:inherit;cursor:pointer;font-size:20px;padding:2px 8px}
+.hm-body{flex:1;min-height:0;overflow:hidden;position:relative;display:grid;gap:4px;align-content:start;grid-template-columns:repeat(auto-fill,minmax(112px,1fr))}
+.hm-body.list{grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
+.list>.hm-card{display:grid;grid-template-columns:44px minmax(0,1fr);column-gap:10px;padding:5px 8px;align-content:center}
+.list .hm-cover{grid-row:span 2}
+.list .hm-title{margin:0;align-self:end}
+.hero>.hm-card:first-child{grid-area:span 2/span 2}
+.hm-wrap.edit .hm-panel{cursor:grab;touch-action:none;user-select:none;outline:2px dashed var(--color-primary)}
+.hm-wrap.edit .hm-body,.hm-wrap.edit .hm-head{pointer-events:none}
+.hm-panel.drag{z-index:5;opacity:.85}
+.hm-grip{display:none;position:absolute;right:0;bottom:0;width:26px;height:26px;cursor:nwse-resize;border-right:4px solid var(--color-primary);border-bottom:4px solid var(--color-primary);border-radius:0 0 var(--radius-lg) 0}
+.edit .hm-grip{display:block}
+.hm-done{position:sticky;bottom:12px;margin:0 auto;z-index:6}
+.hm-menu{position:fixed;z-index:9999;display:flex;flex-direction:column;padding:6px;border-radius:var(--radius-md);background:var(--color-surface-container-high);box-shadow:0 6px 24px #0006}
+.hm-menu button{background:none;border:0;color:var(--color-on-surface);font:var(--type-body-medium);text-align:left;padding:8px 14px;cursor:pointer}
 .albums-grid.hm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
 .hm-card{min-width:0;padding:8px;border-radius:var(--radius-lg);cursor:pointer}
 .hm-cover{aspect-ratio:1;border-radius:var(--radius-md);overflow:hidden;background:var(--color-surface-container-high);display:flex;align-items:center;justify-content:center}
@@ -25650,10 +25661,8 @@ function renderLibrary(){
     if (S._vlist) { S._vlist.destroy(); S._vlist = null; }
     S._lastLibIds = ''; S._lastAlbumIds = '';
     if (S.selectMode && tab !== 'songs') _setSelectMode(false);
-    const head = tab === 'home'
-      ? `<span style="margin-left:auto"></span><button id="hm-edit-btn" class="subnav-btn ui-tab-btn mu-ripple" onclick="hmEdit()">customize</button>`
-      : `<button class="subnav-btn ui-tab-btn mu-ripple" onclick="NAV.back()">‹ library</button>${_sortBtn}`;
-    vc.innerHTML = `<div class="subnav" id="lib-subnav" data-tab="${tab}">${head}</div><div id="lib-content"></div>`;
+    _hmEditing = false;
+    vc.innerHTML = `<div class="subnav" id="lib-subnav" data-tab="${tab}"${_sortBtn ? '' : ' style="display:none"'}>${_sortBtn}</div><div id="lib-content"></div>`;
   } else {
     const lbl = document.getElementById('lib-sort-label');
     if (lbl) lbl.textContent = `${_curSortLabel} ${_curDirSymbol}`;
@@ -32633,25 +32642,93 @@ async function restoreSession() {
   }
 }
 
-const HM_PANELS = { played: 'recently played', added: 'recently added', top: 'most played', albums: 'albums', artists: 'artists', songs: 'all songs' };
-let _hmEditing = false, _hmLists = {};
+const HM_PANELS = { added: 'recently added', played: 'recently played', top: 'most played', albums: 'albums', artists: 'artists' };
+const HM_SIZE = { added: [8, 7], played: [4, 7], top: [5, 5], albums: [7, 5], artists: [12, 4] };
+const HM_FIELD = { added: 'added_at', played: 'last_played', top: 'play_count' };
+let _hmEditing = false, _hmLists = {}, _hmRO = null;
 function _hmCfg() {
   const c = DevPrefs.get('home') || {}, all = Object.keys(HM_PANELS);
   const order = (c.order || []).filter(k => all.includes(k));
-  return { order: order.concat(all.filter(k => !order.includes(k))), off: c.off || [] };
+  return { order: order.concat(all.filter(k => !order.includes(k))), off: c.off || [], size: { ...HM_SIZE, ...c.size } };
 }
-function hmEdit() { _hmEditing = !_hmEditing; renderLibrary(); }
-function hmMove(k, d) {
-  const c = _hmCfg(), i = c.order.indexOf(k), j = i + d;
-  if (j < 0 || j >= c.order.length) return;
-  [c.order[i], c.order[j]] = [c.order[j], c.order[i]];
-  DevPrefs.set('home', c); renderLibrary();
+function _hmSave(patch) { DevPrefs.set('home', { ..._hmCfg(), ...patch }); }
+function _hmSizeCss(el, [w, h]) { el.style.flex = `${w} 1 calc(${w / 12 * 100}% - 12px)`; el.style.height = h * 64 + 'px'; }
+function hmEdit(on) { _hmEditing = on; renderLibrary(); }
+function hmSeeAll(k) {
+  if (k === 'played') return;
+  if (HM_FIELD[k]) { S.libSort = HM_FIELD[k]; S.libSortDir = 'desc'; }
+  NAV.libOpen(HM_FIELD[k] ? 'songs' : k);
 }
-function hmToggle(k) {
+function hmMenu(e, k) {
+  e.stopPropagation();
+  document.querySelector('.hm-menu')?.remove();
+  const m = document.createElement('div');
+  m.className = 'hm-menu';
+  const add = (label, fn) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.onclick = () => { m.remove(); fn(); };
+    m.appendChild(b);
+  };
   const c = _hmCfg();
-  c.off = c.off.includes(k) ? c.off.filter(x => x !== k) : c.off.concat(k);
-  DevPrefs.set('home', c); renderLibrary();
+  add('rearrange', () => hmEdit(true));
+  if (k) add('hide', () => { _hmSave({ off: c.off.concat(k) }); renderLibrary(); });
+  c.off.forEach(o => add('show ' + HM_PANELS[o], () => { _hmSave({ off: c.off.filter(x => x !== o) }); renderLibrary(); }));
+  add('reset layout', () => { DevPrefs.set('home', {}); renderLibrary(); });
+  document.body.appendChild(m);
+  m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - m.offsetWidth - 8)) + 'px';
+  m.style.top = Math.max(8, Math.min(e.clientY, innerHeight - m.offsetHeight - 8)) + 'px';
+  setTimeout(() => document.addEventListener('pointerdown', function close(ev) {
+    if (m.contains(ev.target)) return;
+    m.remove(); document.removeEventListener('pointerdown', close);
+  }));
 }
+function _hmFit(body) {
+  for (const card of body.children) card.style.visibility = card.offsetTop + card.offsetHeight > body.clientHeight + 2 ? 'hidden' : '';
+}
+function _hmDrag(wrap) {
+  wrap.onpointerdown = e => {
+    const p = e.target.closest('.hm-panel');
+    if (!_hmEditing || !p || e.button) return;
+    e.preventDefault();
+    const resize = e.target.classList.contains('hm-grip'), k = p.dataset.k;
+    const start = _hmCfg().size[k], x = e.clientX, y = e.clientY, r = p.getBoundingClientRect();
+    const gx = x - r.left, gy = y - r.top;
+    let size = start, last = null;
+    if (!resize) p.classList.add('drag');
+    const move = ev => {
+      if (resize) {
+        size = [Math.max(3, Math.min(12, Math.round(start[0] + (ev.clientX - x) / wrap.clientWidth * 12))),
+                Math.max(3, Math.min(12, Math.round(start[1] + (ev.clientY - y) / 64)))];
+        _hmSizeCss(p, size);
+        return;
+      }
+      p.style.transform = '';
+      const over = document.elementsFromPoint(ev.clientX, ev.clientY).map(n => n.closest('.hm-panel')).find(n => n && n !== p);
+      if (over && over !== last) {
+        const all = [...wrap.querySelectorAll('.hm-panel')];
+        const before = all.map(n => n.getBoundingClientRect());
+        over[all.indexOf(p) < all.indexOf(over) ? 'after' : 'before'](p);
+        all.forEach((n, i) => {
+          if (n === p) return;
+          const now = n.getBoundingClientRect();
+          n.animate([{ transform: `translate(${before[i].left - now.left}px,${before[i].top - now.top}px)` }, { transform: 'none' }], { duration: 220, easing: 'ease-out' });
+        });
+      }
+      last = over;
+      const home = p.getBoundingClientRect();
+      p.style.transform = `translate(${ev.clientX - gx - home.left}px,${ev.clientY - gy - home.top}px)`;
+    };
+    const up = () => {
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
+      p.classList.remove('drag'); p.style.transform = '';
+      const c = _hmCfg(), seen = [...wrap.querySelectorAll('.hm-panel')].map(n => n.dataset.k);
+      _hmSave({ order: seen.concat(c.order.filter(n => !seen.includes(n))), size: { ...c.size, [k]: size } });
+    };
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+  };
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && _hmEditing && S.view === 'library') hmEdit(false); });
 function _hmCard(img, title, sub, click, round) {
   return `<div class="hm-card mu-ripple" onclick="${click}">
     <div class="hm-cover${round ? ' round' : ''}">${img ? `<img src="${img}" alt="" loading="lazy" onerror="this.remove()">` : '♪'}</div>
@@ -32663,31 +32740,27 @@ const _hmArtist = a => _hmCard(a.image_path ? `/cover/artist/${a.id}` : '', a.na
 function _hmShelf(k) {
   if (k === 'albums') return S.albums.slice(0, 16).map(_hmAlbum).join('');
   if (k === 'artists') return (S.artists || []).slice(0, 16).map(_hmArtist).join('');
-  const field = { played: 'last_played', added: 'added_at', top: 'play_count' }[k];
-  const list = _hmLists[k] = S.library.filter(s => s[field]).sort((a, b) => b[field] > a[field] ? 1 : b[field] < a[field] ? -1 : 0).slice(0, 16);
-  return list.map((s, i) => _hmCard(s.cover_path ? `/cover/${s.id}` : '', s.title, s.artist, `playFromList(_hmLists.${k},${i})`)).join('');
+  const field = HM_FIELD[k];
+  const list = _hmLists[k] = S.library.filter(s => k === 'added' || s[field]).sort((a, b) => b[field] > a[field] ? 1 : b[field] < a[field] ? -1 : 0);
+  return list.slice(0, 40).map((s, i) => _hmCard(s.cover_path ? `/cover/${s.id}` : '', s.title, s.artist, `playFromList(_hmLists.${k},${i})`)).join('');
 }
 function renderLibHome(el) {
   const c = _hmCfg();
-  const btn = document.getElementById('hm-edit-btn');
-  if (btn) btn.textContent = _hmEditing ? 'done' : 'customize';
-  if (!S.library.length && !_hmEditing) {
+  if (_hmEditing && el.querySelector('.hm-wrap.edit')) return;
+  if (!S.library.length) {
     el.innerHTML = `<div class="empty"><div class="ei">♪</div><p>your library is empty</p><button class="btn btn-fill mu-ripple" onclick="setView('add')">add music</button></div>`;
     return;
   }
-  const scrolls = {};
-  el.querySelectorAll('.hm-shelf').forEach(s => scrolls[s.dataset.k] = s.scrollLeft);
-  el.innerHTML = c.order.filter(k => _hmEditing || !c.off.includes(k)).map(k => {
-    const name = HM_PANELS[k];
-    if (_hmEditing) return `<div class="hm-edit"><span>${name}</span>
-      <button class="btn btn-out" onclick="hmMove('${k}',-1)">↑</button><button class="btn btn-out" onclick="hmMove('${k}',1)">↓</button>
-      <button class="btn btn-out" onclick="hmToggle('${k}')">${c.off.includes(k) ? 'show' : 'hide'}</button></div>`;
-    if (k === 'songs') return `<div class="hm-all mu-ripple" onclick="NAV.libOpen('songs')"><span>all songs</span><span>${S.library.length} ›</span></div>`;
-    const more = k === 'albums' || k === 'artists' ? `<button class="btn btn-out mu-ripple" onclick="NAV.libOpen('${k}')">see all</button>` : '';
+  const panels = c.order.filter(k => !c.off.includes(k)).map(k => {
     const cards = _hmShelf(k);
-    return cards ? `<section class="hm-panel"><div class="hm-head"><span>${name}</span>${more}</div><div class="hm-shelf" data-k="${k}">${cards}</div></section>` : '';
+    const kind = k === 'added' ? 'hero' : HM_FIELD[k] ? 'list' : '';
+    return cards ? `<section class="hm-panel" data-k="${k}"><div class="hm-head"><span style="cursor:pointer" onclick="hmSeeAll('${k}')">${HM_PANELS[k]}${k === 'played' ? '' : ' ›'}</span><button class="hm-dots" onclick="hmMenu(event,'${k}')">⋮</button></div><div class="hm-body ${kind}">${cards}</div><i class="hm-grip"></i></section>` : '';
   }).join('');
-  el.querySelectorAll('.hm-shelf').forEach(s => s.scrollLeft = scrolls[s.dataset.k] || 0);
+  el.innerHTML = `<div class="hm-wrap${_hmEditing ? ' edit' : ''}">${panels || '<button class="btn btn-out" onclick="hmMenu(event)">show panels</button>'}</div>${_hmEditing ? '<button class="btn btn-fill hm-done" style="display:block" onclick="hmEdit(false)">done</button>' : ''}`;
+  _hmRO?.disconnect();
+  _hmRO = new ResizeObserver(entries => entries.forEach(en => _hmFit(en.target)));
+  el.querySelectorAll('.hm-panel').forEach(p => { _hmSizeCss(p, c.size[p.dataset.k]); _hmRO.observe(p.querySelector('.hm-body')); });
+  _hmDrag(el.querySelector('.hm-wrap'));
   if (!S.artists) _hmLoadArtists();
 }
 async function _hmLoadArtists() {
