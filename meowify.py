@@ -18765,12 +18765,10 @@ body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!impo
 .hm-panel{position:relative;display:flex;flex-direction:column;min-width:min(280px,100%);padding:10px;border-radius:var(--radius-lg);background:var(--color-surface-container)}
 .hm-head{display:flex;justify-content:space-between;align-items:center;padding:0 8px;font:var(--type-body-large,var(--type-body-medium))}
 .hm-dots{background:none;border:0;color:inherit;cursor:pointer;font-size:20px;padding:2px 8px}
-.hm-body{flex:1;min-height:0;overflow:hidden;position:relative;display:grid;gap:4px;align-content:start;grid-template-columns:repeat(auto-fill,minmax(112px,1fr))}
-.hm-body.list{grid-template-columns:repeat(auto-fill,minmax(220px,1fr))}
-.list>.hm-card{display:grid;grid-template-columns:44px minmax(0,1fr);column-gap:10px;padding:5px 8px;align-content:center}
-.list .hm-cover{grid-row:span 2}
-.list .hm-title{margin:0;align-self:end}
-.hero>.hm-card:first-child{grid-area:span 2/span 2}
+.hm-body{flex:1;min-height:0;overflow:hidden;position:relative;display:grid;gap:4px;align-content:start;grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(112px,1fr))}
+.hm-body.hm-songs{display:block;overflow:hidden auto}
+.hm-songs .song-table{min-width:0;margin:0}
+.hm-hero>.hm-card:first-child{grid-area:span 2/span 2}
 .hm-wrap.edit .hm-panel{cursor:grab;touch-action:none;user-select:none;outline:2px dashed var(--color-primary)}
 .hm-wrap.edit .hm-body,.hm-wrap.edit .hm-head{pointer-events:none}
 .hm-panel.drag{z-index:5;opacity:.85}
@@ -25656,6 +25654,7 @@ function renderLibrary(){
       </button>`
     : '';
   const tab = S.libTab === 'home' && S.libSearch.trim() ? 'songs' : S.libTab;
+  if (S.view === 'library') document.getElementById('vtitle').textContent = { songs: 'all songs', albums: 'albums', artists: 'artists' }[S.libTab] || 'library';
   const _existingSubnav = document.getElementById('lib-subnav');
   if (!_existingSubnav || _existingSubnav.dataset.tab !== tab) {
     if (S._vlist) { S._vlist.destroy(); S._vlist = null; }
@@ -32649,7 +32648,7 @@ let _hmEditing = false, _hmLists = {}, _hmRO = null;
 function _hmCfg() {
   const c = DevPrefs.get('home') || {}, all = Object.keys(HM_PANELS);
   const order = (c.order || []).filter(k => all.includes(k));
-  return { order: order.concat(all.filter(k => !order.includes(k))), off: c.off || [], size: { ...HM_SIZE, ...c.size } };
+  return { order: order.concat(all.filter(k => !order.includes(k))), off: c.off || [], size: { ...HM_SIZE, ...c.size }, bouncy: c.bouncy !== false };
 }
 function _hmSave(patch) { DevPrefs.set('home', { ..._hmCfg(), ...patch }); }
 function _hmSizeCss(el, [w, h]) { el.style.flex = `${w} 1 calc(${w / 12 * 100}% - 12px)`; el.style.height = h * 64 + 'px'; }
@@ -32674,6 +32673,7 @@ function hmMenu(e, k) {
   add('rearrange', () => hmEdit(true));
   if (k) add('hide', () => { _hmSave({ off: c.off.concat(k) }); renderLibrary(); });
   c.off.forEach(o => add('show ' + HM_PANELS[o], () => { _hmSave({ off: c.off.filter(x => x !== o) }); renderLibrary(); }));
+  add('bouncy rearrange: ' + (c.bouncy ? 'on' : 'off'), () => _hmSave({ bouncy: !c.bouncy }));
   add('reset layout', () => { DevPrefs.set('home', {}); renderLibrary(); });
   document.body.appendChild(m);
   m.style.left = Math.max(8, Math.min(e.clientX, innerWidth - m.offsetWidth - 8)) + 'px';
@@ -32686,42 +32686,54 @@ function hmMenu(e, k) {
 function _hmFit(body) {
   for (const card of body.children) card.style.visibility = card.offsetTop + card.offsetHeight > body.clientHeight + 2 ? 'hidden' : '';
 }
+function _hmSlide(el, dx, dy) {
+  bounceStop(el);
+  if (bounceOn() && _hmCfg().bouncy) bounce(el, { ch: [{ p: 'tx', a: dx, b: 0 }, { p: 'ty', a: dy, b: 0 }], sk: .3, end: bounceClean });
+  else el.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0px 0px' }], { duration: 220, easing: 'ease-out' });
+}
 function _hmDrag(wrap) {
   wrap.onpointerdown = e => {
     const p = e.target.closest('.hm-panel');
     if (!_hmEditing || !p || e.button) return;
     e.preventDefault();
     const resize = e.target.classList.contains('hm-grip'), k = p.dataset.k;
+    const z = parseFloat(document.getElementById('app').style.zoom) || 1;
+    // during pointerdown the app patches this rect, so these offsets are already in unzoomed px
     const start = _hmCfg().size[k], x = e.clientX, y = e.clientY, r = p.getBoundingClientRect();
     const gx = x - r.left, gy = y - r.top;
-    let size = start, last = null;
-    if (!resize) p.classList.add('drag');
+    let size = start, last = null, dx = 0, dy = 0;
+    if (!resize) { bounceStop(p); p.classList.add('drag'); }
     const move = ev => {
       if (resize) {
-        size = [Math.max(3, Math.min(12, Math.round(start[0] + (ev.clientX - x) / wrap.clientWidth * 12))),
-                Math.max(3, Math.min(12, Math.round(start[1] + (ev.clientY - y) / 64)))];
+        size = [Math.max(3, Math.min(12, Math.round(start[0] + (ev.clientX - x) / z / wrap.clientWidth * 12))),
+                Math.max(3, Math.min(12, Math.round(start[1] + (ev.clientY - y) / z / 64)))];
         _hmSizeCss(p, size);
         return;
       }
-      p.style.transform = '';
       const over = document.elementsFromPoint(ev.clientX, ev.clientY).map(n => n.closest('.hm-panel')).find(n => n && n !== p);
       if (over && over !== last) {
         const all = [...wrap.querySelectorAll('.hm-panel')];
+        all.forEach(n => { if (n !== p) bounceStop(n); });
+        p.style.translate = '';
         const before = all.map(n => n.getBoundingClientRect());
         over[all.indexOf(p) < all.indexOf(over) ? 'after' : 'before'](p);
         all.forEach((n, i) => {
           if (n === p) return;
           const now = n.getBoundingClientRect();
-          n.animate([{ transform: `translate(${before[i].left - now.left}px,${before[i].top - now.top}px)` }, { transform: 'none' }], { duration: 220, easing: 'ease-out' });
+          _hmSlide(n, (before[i].left - now.left) / z, (before[i].top - now.top) / z);
         });
       }
       last = over;
+      p.style.translate = '';
       const home = p.getBoundingClientRect();
-      p.style.transform = `translate(${ev.clientX - gx - home.left}px,${ev.clientY - gy - home.top}px)`;
+      dx = (ev.clientX - home.left) / z - gx;
+      dy = (ev.clientY - home.top) / z - gy;
+      p.style.translate = `${dx}px ${dy}px`;
     };
     const up = () => {
       removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up);
-      p.classList.remove('drag'); p.style.transform = '';
+      p.classList.remove('drag'); p.style.translate = '';
+      if (dx || dy) _hmSlide(p, dx, dy);
       const c = _hmCfg(), seen = [...wrap.querySelectorAll('.hm-panel')].map(n => n.dataset.k);
       _hmSave({ order: seen.concat(c.order.filter(n => !seen.includes(n))), size: { ...c.size, [k]: size } });
     };
@@ -32742,6 +32754,16 @@ function _hmShelf(k) {
   if (k === 'artists') return (S.artists || []).slice(0, 16).map(_hmArtist).join('');
   const field = HM_FIELD[k];
   const list = _hmLists[k] = S.library.filter(s => k === 'added' || s[field]).sort((a, b) => b[field] > a[field] ? 1 : b[field] < a[field] ? -1 : 0);
+  if (k !== 'added' && list.length) {
+    const cols = ['num', 'thumb', 'title', 'duration', 'menu'];
+    const opts = { view: 'library', cols, template: buildGridTemplate(cols) };
+    // rows read S.viewSongs while being built and when played
+    const prev = S.viewSongs;
+    S.viewSongs = list; _rebuildViewIdx();
+    const rows = list.slice(0, 60).map((s, i) => songRow(s, i + 1, '', opts)).join('');
+    S.viewSongs = prev; _rebuildViewIdx();
+    return `<div class="song-table" style="${_tableStyle(cols)};--song-table-min-w:0px">${rows}</div>`;
+  }
   return list.slice(0, 40).map((s, i) => _hmCard(s.cover_path ? `/cover/${s.id}` : '', s.title, s.artist, `playFromList(_hmLists.${k},${i})`)).join('');
 }
 function renderLibHome(el) {
@@ -32753,13 +32775,24 @@ function renderLibHome(el) {
   }
   const panels = c.order.filter(k => !c.off.includes(k)).map(k => {
     const cards = _hmShelf(k);
-    const kind = k === 'added' ? 'hero' : HM_FIELD[k] ? 'list' : '';
+    const kind = k === 'added' ? 'hm-hero' : HM_FIELD[k] ? 'hm-songs' : '';
     return cards ? `<section class="hm-panel" data-k="${k}"><div class="hm-head"><span style="cursor:pointer" onclick="hmSeeAll('${k}')">${HM_PANELS[k]}${k === 'played' ? '' : ' ›'}</span><button class="hm-dots" onclick="hmMenu(event,'${k}')">⋮</button></div><div class="hm-body ${kind}">${cards}</div><i class="hm-grip"></i></section>` : '';
   }).join('');
+  const scrolls = {};
+  el.querySelectorAll('.hm-panel').forEach(p => scrolls[p.dataset.k] = p.querySelector('.hm-body').scrollTop);
   el.innerHTML = `<div class="hm-wrap${_hmEditing ? ' edit' : ''}">${panels || '<button class="btn btn-out" onclick="hmMenu(event)">show panels</button>'}</div>${_hmEditing ? '<button class="btn btn-fill hm-done" style="display:block" onclick="hmEdit(false)">done</button>' : ''}`;
   _hmRO?.disconnect();
   _hmRO = new ResizeObserver(entries => entries.forEach(en => _hmFit(en.target)));
-  el.querySelectorAll('.hm-panel').forEach(p => { _hmSizeCss(p, c.size[p.dataset.k]); _hmRO.observe(p.querySelector('.hm-body')); });
+  el.querySelectorAll('.hm-panel').forEach(p => {
+    const k = p.dataset.k, body = p.querySelector('.hm-body');
+    _hmSizeCss(p, c.size[k]);
+    if (body.classList.contains('hm-songs')) {
+      const use = () => { S.viewSongs = [..._hmLists[k]]; _rebuildViewIdx(); };
+      body.addEventListener('pointerdown', use, true);
+      body.addEventListener('contextmenu', use, true);
+      body.scrollTop = scrolls[k] || 0;
+    } else _hmRO.observe(body);
+  });
   _hmDrag(el.querySelector('.hm-wrap'));
   if (!S.artists) _hmLoadArtists();
 }
