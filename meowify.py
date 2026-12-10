@@ -18770,7 +18770,7 @@ body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!impo
 .hm-songs .song-table{min-width:0;margin:0}
 .hm-hero>.hm-card:first-child{grid-area:span 2/span 2}
 #lib-subnav:not([data-tab="home"])+#lib-content{padding-top:14px}
-.hm-songs .song-row{grid-template-columns:32px minmax(0,1fr) auto 32px!important}
+.hm-songs .song-row{grid-template-columns:32px minmax(0,1fr) auto auto!important}
 .hm-body.hm-row{grid-auto-flow:column;grid-auto-columns:144px;grid-template-columns:none;overflow-x:auto;scrollbar-width:none}
 .hm-wrap .hm-panel{transition:flex-basis .15s ease-out,flex-grow .15s ease-out,height .25s ease-out}
 .hm-wrap.edit .hm-panel{cursor:grab;touch-action:none;user-select:none;outline:2px dashed var(--color-primary)}
@@ -32714,7 +32714,7 @@ function _hmRank(items, keysOf, idOf) {
   }
   return [...items].sort((a, b) => (score[idOf(b)] || 0) - (score[idOf(a)] || 0));
 }
-const _hmRankArtists = list => _hmRank(list, s => (s.artist || '').toLowerCase().split(', '), a => a.name.toLowerCase());
+const _hmRankArtists = list => _hmRank(list, s => [s.artist, s.featuring_artists].filter(Boolean).join(', ').toLowerCase().split(', '), a => a.name.toLowerCase());
 function _hmSlide(el, dx, dy) {
   bounceStop(el);
   if (bounceOn() && _hmCfg().bouncy) bounce(el, { ch: [{ p: 'tx', a: dx, b: 0 }, { p: 'ty', a: dy, b: 0 }], sk: .3, end: bounceClean });
@@ -32779,7 +32779,7 @@ function _hmDrag(wrap) {
       const c = _hmCfg(), seen = [...wrap.querySelectorAll('.hm-panel')].map(n => n.dataset.k);
       _hmSave({ order: seen.concat(c.order.filter(n => !seen.includes(n))), size: { ...c.size, [k]: size } });
       wrap.querySelectorAll('.hm-panel').forEach(n => { n.style.transition = ''; if (n !== p) n.style.translate = ''; });
-      _hmBalance(wrap);
+      setTimeout(() => _hmBalance(wrap), 280);
     };
     addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
   };
