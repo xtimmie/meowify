@@ -18761,6 +18761,20 @@ body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!impo
   width:100%;aspect-ratio:1;object-fit:cover;
   border-radius:var(--radius-md);background:var(--color-surface-container-high);
 }
+.hm-panel{margin-bottom:24px}
+.hm-head,.hm-all,.hm-edit{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font:var(--type-body-large,var(--type-body-medium))}
+.hm-all,.hm-edit{padding:14px 16px;border-radius:var(--radius-lg);background:var(--color-surface-container)}
+.hm-all{cursor:pointer;margin-bottom:24px}
+.hm-edit span{margin-right:auto}
+.hm-shelf{display:flex;gap:12px;overflow-x:auto;padding-bottom:8px}
+.hm-shelf>.hm-card{flex:0 0 150px}
+.albums-grid.hm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
+.hm-card{min-width:0;padding:8px;border-radius:var(--radius-lg);cursor:pointer}
+.hm-cover{aspect-ratio:1;border-radius:var(--radius-md);overflow:hidden;background:var(--color-surface-container-high);display:flex;align-items:center;justify-content:center}
+.hm-cover.round{border-radius:50%;corner-shape:round}
+.hm-cover img{width:100%;height:100%;object-fit:cover}
+.hm-title,.hm-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:var(--type-body-medium);margin-top:6px}
+.hm-sub{font:var(--type-body-small);color:var(--color-on-surface-variant);margin-top:0}
 /* desktop cover inside albumCard - overridden on mobile */
 .lib-album-cover{
   width:100%;aspect-ratio:1;
@@ -22575,7 +22589,7 @@ const S = {
   gapless: true, volume: 0.8,
   cur: null,
   viewSongs: [],
-  libTab: 'songs',
+  libTab: 'home',
   libSearch: '',
   libSort: 'added_at',
   libSortDir: 'desc',
@@ -25630,43 +25644,25 @@ function renderLibrary(){
         <span id="lib-sort-label">${S.libSearch.trim() ? 'relevance' : esc(_curSortLabel) + ' ' + _curDirSymbol}</span>
       </button>`
     : '';
-  const subnav=`<div class="subnav">
-    <button class="subnav-btn ui-tab-btn ${S.libTab==='songs'?'on':''}" onclick="S.libTab='songs';document.getElementById('vc').scrollTop=0;_navPush({view:'library',libTab:'songs'});renderLibrary()">songs</button>
-    <button class="subnav-btn ui-tab-btn ${S.libTab==='albums'?'on':''}" onclick="S.libTab='albums';document.getElementById('vc').scrollTop=0;_navPush({view:'library',libTab:'albums'});renderLibrary()">albums</button>
-    ${_sortBtn}
-  </div>`;
-  // write persistent shell (subnav) only on first render or tab switch
-  // subsequent calls only update #lib-content to avoid resetting button animations
+  const tab = S.libTab === 'home' && S.libSearch.trim() ? 'songs' : S.libTab;
   const _existingSubnav = document.getElementById('lib-subnav');
-  if (!_existingSubnav) {
-    vc.innerHTML = subnav.replace('<div class="subnav"', '<div class="subnav" id="lib-subnav" data-tab="' + S.libTab + '"') +
-      `<div id="lib-content"></div>`;
+  if (!_existingSubnav || _existingSubnav.dataset.tab !== tab) {
+    if (S._vlist) { S._vlist.destroy(); S._vlist = null; }
+    S._lastLibIds = ''; S._lastAlbumIds = '';
+    if (S.selectMode && tab !== 'songs') _setSelectMode(false);
+    const head = tab === 'home'
+      ? `<span style="margin-left:auto"></span><button class="subnav-btn ui-tab-btn mu-ripple" onclick="hmEdit()">customize</button>`
+      : `<button class="subnav-btn ui-tab-btn mu-ripple" onclick="NAV.back()">‹ library</button>${_sortBtn}`;
+    vc.innerHTML = `<div class="subnav" id="lib-subnav" data-tab="${tab}">${head}</div><div id="lib-content"></div>`;
   } else {
-    _existingSubnav.dataset.tab = S.libTab;
-    _existingSubnav.querySelectorAll('.subnav-btn').forEach(b => {
-      const tab = b.getAttribute('onclick')?.match(/'(songs|albums)'/)?.[1];
-      if (tab) b.classList.toggle('on', tab === S.libTab);
-    });
-    // sync sort button - add if switching to songs on mobile, remove if switching away
-    const existingBtn = document.getElementById('lib-sort-btn');
-    if (isMobile() && S.libTab === 'songs') {
-      if (existingBtn) {
-        // already there, just update label
-        const lbl = document.getElementById('lib-sort-label');
-        if (lbl) lbl.textContent = `${_curSortLabel} ${_curDirSymbol}`;
-      } else {
-        // inject it
-        _existingSubnav.insertAdjacentHTML('beforeend', _sortBtn);
-      }
-    } else {
-      if (existingBtn) existingBtn.remove();
-      document.getElementById('lib-sel-btn')?.remove();
-      if (S.selectMode && S.view === 'library') _setSelectMode(false);
-    }
+    const lbl = document.getElementById('lib-sort-label');
+    if (lbl) lbl.textContent = `${_curSortLabel} ${_curDirSymbol}`;
   }
   const _lc = document.getElementById('lib-content');
+  if (tab === 'home') { renderLibHome(_lc); return; }
+  if (tab === 'artists') { renderLibArtists(_lc); return; }
 
-  if(S.libTab==='albums'){
+  if(tab==='albums'){
     if(S._vlist){S._vlist.destroy();S._vlist=null;}
     S._lastLibIds='';
     let albums=S.albums;
@@ -32637,6 +32633,65 @@ async function restoreSession() {
   }
 }
 
+const HM_PANELS = { played: 'recently played', added: 'recently added', top: 'most played', albums: 'albums', artists: 'artists', songs: 'all songs' };
+let _hmEditing = false, _hmLists = {};
+function _hmCfg() {
+  const c = DevPrefs.get('home') || {}, all = Object.keys(HM_PANELS);
+  const order = (c.order || []).filter(k => all.includes(k));
+  return { order: order.concat(all.filter(k => !order.includes(k))), off: c.off || [] };
+}
+function hmEdit() { _hmEditing = !_hmEditing; renderLibrary(); }
+function hmMove(k, d) {
+  const c = _hmCfg(), i = c.order.indexOf(k), j = i + d;
+  if (j < 0 || j >= c.order.length) return;
+  [c.order[i], c.order[j]] = [c.order[j], c.order[i]];
+  DevPrefs.set('home', c); renderLibrary();
+}
+function hmToggle(k) {
+  const c = _hmCfg();
+  c.off = c.off.includes(k) ? c.off.filter(x => x !== k) : c.off.concat(k);
+  DevPrefs.set('home', c); renderLibrary();
+}
+function _hmCard(img, title, sub, click, round) {
+  return `<div class="hm-card mu-ripple" onclick="${click}">
+    <div class="hm-cover${round ? ' round' : ''}">${img ? `<img src="${img}" alt="" loading="lazy" onerror="this.remove()">` : '♪'}</div>
+    <div class="hm-title">${esc(title || '')}</div><div class="hm-sub">${esc(sub || '')}</div>
+  </div>`;
+}
+const _hmAlbum = a => _hmCard(a.cover_path ? `/cover/${a.id}` : '', a.title, a.artist, `setView('album',null,'${a.id}')`);
+const _hmArtist = a => _hmCard(a.image_path ? `/cover/artist/${a.id}` : '', a.name, `${a.song_count} songs`, `navigateToArtist('${a.id}',true,this)`, true);
+function _hmShelf(k) {
+  if (k === 'albums') return S.albums.slice(0, 16).map(_hmAlbum).join('');
+  if (k === 'artists') return (S.artists || []).slice(0, 16).map(_hmArtist).join('');
+  const field = { played: 'last_played', added: 'added_at', top: 'play_count' }[k];
+  const list = _hmLists[k] = S.library.filter(s => s[field]).sort((a, b) => b[field] > a[field] ? 1 : b[field] < a[field] ? -1 : 0).slice(0, 16);
+  return list.map((s, i) => _hmCard(s.cover_path ? `/cover/${s.id}` : '', s.title, s.artist, `playFromList(_hmLists.${k},${i})`)).join('');
+}
+function renderLibHome(el) {
+  const c = _hmCfg();
+  el.innerHTML = c.order.filter(k => _hmEditing || !c.off.includes(k)).map(k => {
+    const name = HM_PANELS[k];
+    if (_hmEditing) return `<div class="hm-edit"><span>${name}</span>
+      <button class="btn btn-out" onclick="hmMove('${k}',-1)">↑</button><button class="btn btn-out" onclick="hmMove('${k}',1)">↓</button>
+      <button class="btn btn-out" onclick="hmToggle('${k}')">${c.off.includes(k) ? 'show' : 'hide'}</button></div>`;
+    if (k === 'songs') return `<div class="hm-all mu-ripple" onclick="NAV.libOpen('songs')"><span>all songs</span><span>${S.library.length} ›</span></div>`;
+    const more = k === 'albums' || k === 'artists' ? `<button class="btn btn-out mu-ripple" onclick="NAV.libOpen('${k}')">see all</button>` : '';
+    const cards = _hmShelf(k);
+    return cards ? `<section class="hm-panel"><div class="hm-head"><span>${name}</span>${more}</div><div class="hm-shelf">${cards}</div></section>` : '';
+  }).join('');
+  if (!S.artists) _hmLoadArtists();
+}
+async function _hmLoadArtists() {
+  const r = await api('GET', '/api/artists');
+  S.artists = Array.isArray(r) ? r.filter(a => a.song_count) : [];
+  if (S.view === 'library' && (S.libTab === 'home' || S.libTab === 'artists')) renderLibrary();
+}
+function renderLibArtists(el) {
+  if (!S.artists) { _hmLoadArtists(); return; }
+  const q = S.libSearch.trim().toLowerCase();
+  el.innerHTML = `<div class="albums-grid hm-grid">${S.artists.filter(a => a.name.toLowerCase().includes(q)).map(_hmArtist).join('')}</div>`;
+}
+
 function albumCard(a) {
   const cov = a.cover_path ? `<img src="/cover/${a.id}" alt="" onerror="this.style.display='none'">` : '💿';
   return `<div class="lib-album ui-panel mu-ripple" data-ripple onpointerenter="_albPrefetch('${a.id}')" onclick="setView('album',null,'${a.id}')">
@@ -34779,7 +34834,7 @@ const NAV = (() => {
 
   function render(e) {
     _navPending = { section: e.section, sub: e.sub };
-    if (e.view === 'library' && e.libTab) S.libTab = e.libTab;
+    if (e.view === 'library') S.libTab = e.libTab || 'home';
     const vc = $('vc');
     if (e.view === 'settings' && S.view === 'settings') {
       window._settingsSection = e.section;
@@ -34996,6 +35051,7 @@ const NAV = (() => {
     settled: () => run ? Promise.all(run.anims.map(a => a.finished)).then(() => {}, () => {}) : Promise.resolve(),
     fixAid: (from, to) => { const e = top(); if (e && e.view === 'artist' && e.aid === from) e.aid = to; },
     libTab: t => { const e = top(); if (e && e.view === 'library') e.libTab = t; },
+    libOpen: t => push({ ...mkEntry('library'), libTab: t, sub: t }),
     state: () => ({ active, stacks }),
   };
 })();
@@ -44699,8 +44755,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     ).join('');
     document.getElementById('vc').innerHTML =
       `<div class="subnav" id="lib-subnav" data-tab="songs">` +
-        `<button class="subnav-btn ui-tab-btn on" onclick="S.libTab='songs';document.getElementById('vc').scrollTop=0;_navPush({view:'library',libTab:'songs'});renderLibrary()">songs</button>` +
-        `<button class="subnav-btn ui-tab-btn" onclick="S.libTab='albums';document.getElementById('vc').scrollTop=0;_navPush({view:'library',libTab:'albums'});renderLibrary()">albums</button>` +
       `</div>` +
       `<div id="lib-content">` +
         `<div class="song-table" style="${_tStyle};opacity:0.55">` +
