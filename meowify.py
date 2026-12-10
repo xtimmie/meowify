@@ -25637,7 +25637,7 @@ function renderLibrary(){
   const _sortFields=[['added_at','Date'],['title','Title'],['artist','Artist'],['play_count','Plays'],['duration','Duration']];
   const _curSortLabel = (_sortFields.find(([f])=>f===S.libSort)||_sortFields[0])[1];
   const _curDirSymbol = S.libSortDir==='asc' ? '↑' : '↓';
-  const _sortBtn = isMobile() && S.libTab==='songs'
+  const _sortBtn = isMobile() && (S.libTab==='songs' || (S.libTab==='home' && S.libSearch.trim()))
     ? `<span style="margin-left:auto"></span>
       <button id="lib-sort-btn" class="mob-sort-btn mu-ripple" onclick="openSortDrawer()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="9" y1="18" x2="15" y2="18"/></svg>
@@ -25651,7 +25651,7 @@ function renderLibrary(){
     S._lastLibIds = ''; S._lastAlbumIds = '';
     if (S.selectMode && tab !== 'songs') _setSelectMode(false);
     const head = tab === 'home'
-      ? `<span style="margin-left:auto"></span><button class="subnav-btn ui-tab-btn mu-ripple" onclick="hmEdit()">customize</button>`
+      ? `<span style="margin-left:auto"></span><button id="hm-edit-btn" class="subnav-btn ui-tab-btn mu-ripple" onclick="hmEdit()">customize</button>`
       : `<button class="subnav-btn ui-tab-btn mu-ripple" onclick="NAV.back()">‹ library</button>${_sortBtn}`;
     vc.innerHTML = `<div class="subnav" id="lib-subnav" data-tab="${tab}">${head}</div><div id="lib-content"></div>`;
   } else {
@@ -32669,6 +32669,14 @@ function _hmShelf(k) {
 }
 function renderLibHome(el) {
   const c = _hmCfg();
+  const btn = document.getElementById('hm-edit-btn');
+  if (btn) btn.textContent = _hmEditing ? 'done' : 'customize';
+  if (!S.library.length && !_hmEditing) {
+    el.innerHTML = `<div class="empty"><div class="ei">♪</div><p>your library is empty</p><button class="btn btn-fill mu-ripple" onclick="setView('add')">add music</button></div>`;
+    return;
+  }
+  const scrolls = {};
+  el.querySelectorAll('.hm-shelf').forEach(s => scrolls[s.dataset.k] = s.scrollLeft);
   el.innerHTML = c.order.filter(k => _hmEditing || !c.off.includes(k)).map(k => {
     const name = HM_PANELS[k];
     if (_hmEditing) return `<div class="hm-edit"><span>${name}</span>
@@ -32677,23 +32685,27 @@ function renderLibHome(el) {
     if (k === 'songs') return `<div class="hm-all mu-ripple" onclick="NAV.libOpen('songs')"><span>all songs</span><span>${S.library.length} ›</span></div>`;
     const more = k === 'albums' || k === 'artists' ? `<button class="btn btn-out mu-ripple" onclick="NAV.libOpen('${k}')">see all</button>` : '';
     const cards = _hmShelf(k);
-    return cards ? `<section class="hm-panel"><div class="hm-head"><span>${name}</span>${more}</div><div class="hm-shelf">${cards}</div></section>` : '';
+    return cards ? `<section class="hm-panel"><div class="hm-head"><span>${name}</span>${more}</div><div class="hm-shelf" data-k="${k}">${cards}</div></section>` : '';
   }).join('');
+  el.querySelectorAll('.hm-shelf').forEach(s => s.scrollLeft = scrolls[s.dataset.k] || 0);
   if (!S.artists) _hmLoadArtists();
 }
 async function _hmLoadArtists() {
   const r = await api('GET', '/api/artists');
-  S.artists = Array.isArray(r) ? r.filter(a => a.song_count) : [];
+  const next = Array.isArray(r) ? r.filter(a => a.song_count && a.name) : [];
+  if (S.artists && JSON.stringify(S.artists) === JSON.stringify(next)) return;
+  S.artists = next;
   if (S.view === 'library' && (S.libTab === 'home' || S.libTab === 'artists')) renderLibrary();
 }
 function renderLibArtists(el) {
   if (!S.artists) { _hmLoadArtists(); return; }
   const q = S.libSearch.trim().toLowerCase();
-  el.innerHTML = `<div class="albums-grid hm-grid">${S.artists.filter(a => a.name.toLowerCase().includes(q)).map(_hmArtist).join('')}</div>`;
+  const list = S.artists.filter(a => a.name.toLowerCase().includes(q));
+  el.innerHTML = list.length ? `<div class="albums-grid hm-grid">${list.map(_hmArtist).join('')}</div>` : `<div class="empty"><p>no artists found</p></div>`;
 }
 
 function albumCard(a) {
-  const cov = a.cover_path ? `<img src="/cover/${a.id}" alt="" onerror="this.style.display='none'">` : '💿';
+  const cov = a.cover_path ? `<img src="/cover/${a.id}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none'">` : '💿';
   return `<div class="lib-album ui-panel mu-ripple" data-ripple onpointerenter="_albPrefetch('${a.id}')" onclick="setView('album',null,'${a.id}')">
     <div class="lib-album-cover">${cov}</div>
     <div class="lib-album-info">
@@ -42017,6 +42029,7 @@ async function loadData() {
   // dont reset _lastLibIds here, renderLibrary compares fresh ids against what is actually rendered and updates in place
   S.playlists = await api('GET', '/api/playlists') || [];
   S.albums = await api('GET', '/api/albums') || [];
+  if (S.artists) _hmLoadArtists();
   _loadAliasMap();
   // keep _albTracks, renderAlbumDetail already revalidates against a fresh fetch (no skeleton blink)
   const validIds = new Set(S.library.map(s => s.id));
