@@ -6816,6 +6816,20 @@ def _full_dur(fp):
     except Exception:
         return 0.0
 
+def _src_render(fp):
+    # the editor's timeline. lossy files (vbr mp3 especially) get decoded by ffmpeg into a cached flac, so the
+    # times the user picks while listening are exactly the times ffmpeg cuts at. browsers estimate positions in
+    # vbr mp3 from the bitrate and tag readers estimate its length, which is what shifted saved chapters
+    if Path(fp).suffix.lower() in ('.flac', '.wav') or not shutil.which('ffmpeg'):
+        return fp
+    return str(_trim_cut(fp, [[0.0, None]]))
+
+def _exact_dur(fp):
+    try:
+        return _full_dur(_src_render(fp)) or _full_dur(fp)
+    except Exception:
+        return _full_dur(fp)
+
 def _load_chapters(raw):
     try:
         return json.loads(raw) if raw else []
@@ -6828,12 +6842,14 @@ def api_song_edit_get(sid):
         row = c.execute("SELECT file_path, segments, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
     if not row or not row[0] or not os.path.exists(row[0]):
         return jsonify({'error': 'not found'}), 404
-    full = _full_dur(row[0])
+    full = _exact_dur(row[0])
     if not full:
         return jsonify({'error': 'cannot read duration'}), 500
     segs = _norm_segs(_song_segs(row[1], row[2], row[3]), full)
+    with db() as c:
+        sibs = _file_siblings(c, row[0], full)
     return jsonify({'full_duration': full, 'segments': segs, 'chapters': _load_chapters(row[4]),
-                    'ffmpeg': bool(shutil.which('ffmpeg'))})
+                    'siblings': sibs if len(sibs) > 1 else [], 'ffmpeg': bool(shutil.which('ffmpeg'))})
 
 @app.route('/api/songs/<sid>/chapters', methods=['PUT'])
 def api_song_chapters_put(sid):
@@ -6862,7 +6878,7 @@ def api_song_cuts(sid):
     if not row or not row[0] or not os.path.exists(row[0]):
         return jsonify({'error': 'not found'}), 404
     fp = row[0]
-    full = _full_dur(fp)
+    full = _exact_dur(fp)
     if not full:
         return jsonify({'error': 'cannot read duration'}), 500
     segs = _clean_segs(data.get('segments'), full)
@@ -6920,17 +6936,19 @@ def api_song_cuts(sid):
 @app.route('/api/songs/<sid>/split-chapters', methods=['POST'])
 def api_song_split_chapters(sid):
     # {chapters: [{t, title, artist?}] in playback time, mode, album_title, artist, keep_original}
+    # every chapter becomes a brand new song. without keep_original the long song is replaced: the chapters take its
+    # place in playlists, inherit its date added and get its plays spread over them by how far each play got
     data = request.json or {}
     mode = 'burn' if data.get('mode') == 'burn' else 'virtual'
     keep_original = bool(data.get('keep_original', False))
     with db() as c:
-        src = c.execute("SELECT file_path, cover_path, artist, title, segments, trim_start, trim_end FROM songs WHERE id=?", (sid,)).fetchone()
+        src = c.execute("SELECT file_path, cover_path, artist, title, segments, trim_start, trim_end, added_at FROM songs WHERE id=?", (sid,)).fetchone()
     if not src or not src[0] or not os.path.exists(src[0]):
         return jsonify({'error': 'not found'}), 404
     if not shutil.which('ffmpeg'):
         return jsonify({'error': 'splitting needs ffmpeg on this device'}), 501
     fp = src[0]
-    full = _full_dur(fp)
+    full = _exact_dur(fp)
     if not full:
         return jsonify({'error': 'cannot read duration'}), 500
     segs = _norm_segs(_song_segs(src[4], src[5], src[6]), full)
@@ -6948,95 +6966,201 @@ def api_song_split_chapters(sid):
     for a, b in zip(chs, chs[1:]):
         if b['t'] - a['t'] < 0.05:
             return jsonify({'error': 'chapters too close together'}), 400
+    album_title = (data.get('album_title') or src[3] or 'untitled').strip()
+    album_artist = (data.get('artist') or src[2] or '').strip()
     parts = []
     for i, ch in enumerate(chs):
         y = chs[i + 1]['t'] if i + 1 < len(chs) else out_dur
-        parts.append((ch, _map_out_range(segs, ch['t'], y), y - ch['t']))
-    album_title = (data.get('album_title') or src[3] or 'untitled').strip()
-    album_artist = (data.get('artist') or src[2] or '').strip()
+        parts.append({'ttl': ch['title'] or f'{album_title} {i + 1}', 'art': ch['artist'] or album_artist,
+                      'a': ch['t'], 'b': y, 'rngs': _map_out_range(segs, ch['t'], y)})
     ext = Path(fp).suffix
-    reuse_first = not keep_original
-    new_files = [None] * len(parts)
     if mode == 'burn':
         mkdirs()
         made = []
         try:
-            for i, (ch, rngs, _d) in enumerate(parts):
-                dest = mdir() / f"{uuid.uuid4()}{ext if len(rngs) == 1 else '.flac'}"
-                _burn_cut(fp, dest, _play_segs(rngs, full))
+            for i, p in enumerate(parts):
+                dest = mdir() / f"{uuid.uuid4()}{ext if len(p['rngs']) == 1 else '.flac'}"
+                _burn_cut(fp, dest, _play_segs(p['rngs'], full))
                 made.append(dest)
                 try:
-                    write_meta(str(dest), ch['title'] or f'{album_title} {i + 1}', ch['artist'] or album_artist, album_title, i + 1)
+                    write_meta(str(dest), p['ttl'], p['art'], album_title, i + 1)
                 except Exception:
                     pass
-                new_files[i] = str(dest)
+                p['file'] = str(dest)
         except Exception as ex:
-            for p in made:
-                Path(p).unlink(missing_ok=True)
+            for m in made:
+                Path(m).unlink(missing_ok=True)
             return jsonify({'error': str(ex)}), 500
     else:
-        for _c, rngs, _d in parts:
+        for p in parts:
             try:
-                _trim_cut(fp, _play_segs(rngs, full))
+                _trim_cut(fp, _play_segs(p['rngs'], full))
             except Exception as ex:
                 return jsonify({'error': str(ex)}), 500
     now = int(time.time())
+    added = now if keep_original else (src[7] or now)
     album_id = data.get('album_id') or str(uuid.uuid4())
-    song_ids = []
     with db() as c:
         if not c.execute("SELECT 1 FROM albums WHERE id=?", (album_id,)).fetchone():
             c.execute("INSERT INTO albums (id,title,artist,cover_path,source,created_at) VALUES (?,?,?,?,?,?)",
                       (album_id, album_title, album_artist, src[1], 'local', now))
-        for i, (ch, rngs, dur) in enumerate(parts):
-            ttl = ch['title'] or f'{album_title} {i + 1}'
-            art = ch['artist'] or album_artist
+        for i, p in enumerate(parts):
             if mode == 'burn':
-                fpath, sj, ts, te = new_files[i], None, None, None
+                fpath, sj, ts, te = p['file'], None, None, None
             else:
                 fpath = fp
-                sj, ts, te = _seg_cols(rngs, full)
-            if i == 0 and reuse_first:
-                nid = sid
-                sync_id = c.execute("SELECT sync_id FROM songs WHERE id=?", (sid,)).fetchone()[0]
-                c.execute("UPDATE album_tracks SET song_id=NULL WHERE song_id=?", (sid,))
-                c.execute("UPDATE songs SET title=?, artist=?, album=?, album_id=?, track_num=?, duration=?, file_path=?, "
-                          "segments=?, trim_start=?, trim_end=?, chapters=NULL, loudness_lufs=NULL, modified_at=? WHERE id=?",
-                          (ttl, art, album_title, album_id, i + 1, dur, fpath, sj, ts, te, now, sid))
+                sj, ts, te = _seg_cols(p['rngs'], full)
+            p['id'] = str(uuid.uuid4())
+            sync_id = str(uuid.uuid4())
+            c.execute("INSERT INTO songs (id,sync_id,title,artist,album,duration,file_path,cover_path,source,source_id,"
+                      "added_at,modified_at,album_id,track_num,play_count,last_played,segments,trim_start,trim_end) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (p['id'], sync_id, p['ttl'], p['art'], album_title, p['b'] - p['a'], fpath, src[1], 'local', None,
+                       added, now, album_id, i + 1, 0, None, sj, ts, te))
+            c.execute("INSERT INTO album_tracks (id, album_id, song_id, title, artist, track_num) VALUES (?,?,?,?,?,?)",
+                      (str(uuid.uuid4()), album_id, p['id'], p['ttl'], p['art'], i + 1))
+            try:
+                _upsert_song_artists(c, p['id'], p['art'], '')
+            except Exception:
+                pass
+            _record_sync_action('song_set_album', sync_id, target2=album_id, conn=c)
+        if keep_original:
+            c.execute("UPDATE songs SET chapters=?, modified_at=? WHERE id=?",
+                      (json.dumps([{'t': round(ch['t'], 6), 'title': ch['title']} for ch in chs]), now, sid))
+        else:
+            # the chapters take the long song's place in every playlist
+            n = len(parts)
+            for pid, pos in c.execute("SELECT playlist_id, position FROM playlist_songs WHERE song_id=?", (sid,)).fetchall():
+                c.execute("UPDATE playlist_songs SET position=position+? WHERE playlist_id=? AND position>?", (n - 1, pid, pos))
+                c.execute("DELETE FROM playlist_songs WHERE playlist_id=? AND song_id=?", (pid, sid))
+                for k, p in enumerate(parts):
+                    c.execute("INSERT INTO playlist_songs (playlist_id, song_id, position) VALUES (?,?,?)", (pid, p['id'], pos + k))
+    if not keep_original:
+        try:
+            _split_transfer_stats(src[2] or '', src[3] or '', parts)
+        except Exception as e:
+            _log_server.warning(f'[split] stats transfer failed: {e}')
+        api_del_song(sid)  # the file stays while the chapter songs still point at it
+    for p in parts:
+        try:
+            _stats_link_song(p['id'], p['art'], p['ttl'])
+        except Exception:
+            pass
+        _trim_reanalyze(p['id'])
+    return jsonify({'ok': True, 'album_id': album_id, 'song_ids': [p['id'] for p in parts],
+                    'replaced': None if keep_original else sid})
+
+def _split_transfer_stats(artist, title, parts):
+    # a play of the long song only says how long it ran (ms_played), not where, so each play is read as listened
+    # from the start: a chapter gets the play when it got at least min(30s, half of it). the long song's own
+    # history is removed afterwards so nothing counts twice
+    with db() as c:
+        row = _stats_fuzzy_match(c, artist, title)
+        if not row:
+            return
+        ssid = row['id']
+        evs = c.execute("SELECT timestamp, source, ms_played, skipped, reason_end, reason_start, shuffle, offline, shuffle_mode "
+                        "FROM play_events WHERE song_stats_id=?", (ssid,)).fetchall()
+    end_all = parts[-1]['b']
+    for ts, srcn, ms, sk, rend, rstart, sh, off, shm in evs:
+        heard = ms / 1000.0 if ms is not None else (0.0 if sk else end_all)
+        for p in parts:
+            got = min(heard, p['b']) - p['a']
+            if got <= 0:
+                break
+            if got >= min(30.0, 0.5 * (p['b'] - p['a'])):
+                done = heard >= p['b'] - 1.0
+                _stats_upsert(p['art'], p['ttl'], timestamp=ts, source=srcn or 'meowify', shuffle=sh, shuffle_mode=shm,
+                              offline=off, ms_played=int(got * 1000), skipped=False,
+                              reason_end='trackdone' if done else rend, reason_start=rstart)
+    with db() as c:
+        c.execute("DELETE FROM play_events WHERE song_stats_id=?", (ssid,))
+        c.execute("DELETE FROM song_stats WHERE id=?", (ssid,))
+        _sync_song_counts_from_stats(c)
+
+def _file_siblings(c, fp, full):
+    # songs that are virtual chapters of the same file, in file order
+    out = []
+    for r in c.execute("SELECT id, title, artist, segments, trim_start, trim_end FROM songs WHERE file_path=?", (fp,)).fetchall():
+        sg = _norm_segs(_song_segs(r[3], r[4], r[5]), full)
+        out.append({'id': r[0], 'title': r[1] or '', 'artist': r[2] or '', 'start': sg[0][0], 'end': sg[-1][1]})
+    out.sort(key=lambda x: x['start'])
+    return out
+
+@app.route('/api/songs/<sid>/file-chapters', methods=['POST'])
+def api_song_file_chapters(sid):
+    # edit the chapter songs sharing one file together: {chapters: [{id?, t, title}]} in file time. a chapter with an
+    # id updates that song, one without becomes a new song, a song left out is deleted (the file stays while used)
+    data = request.json or {}
+    with db() as c:
+        row = c.execute("SELECT file_path, album_id, album, artist, cover_path, added_at FROM songs WHERE id=?", (sid,)).fetchone()
+    if not row or not row[0] or not os.path.exists(row[0]):
+        return jsonify({'error': 'not found'}), 404
+    fp = row[0]
+    full = _exact_dur(fp)
+    if not full:
+        return jsonify({'error': 'cannot read duration'}), 500
+    with db() as c:
+        sibs = {s['id']: s for s in _file_siblings(c, fp, full)}
+    chs = []
+    for ch in (data.get('chapters') or []):
+        ch = ch or {}
+        t = _num(ch.get('t'))
+        if t is None or t >= full - 0.05:
+            continue
+        cid = ch.get('id') if ch.get('id') in sibs else None
+        chs.append({'id': cid, 't': round(t, 6), 'title': str(ch.get('title') or '').strip()[:200]})
+    chs.sort(key=lambda x: x['t'])
+    if not chs:
+        return jsonify({'error': 'need at least one chapter'}), 400
+    for a, b in zip(chs, chs[1:]):
+        if b['t'] - a['t'] < 0.05:
+            return jsonify({'error': 'chapters too close together'}), 400
+    seen = set()
+    for ch in chs:
+        if ch['id'] in seen:
+            ch['id'] = None
+        seen.add(ch['id'])
+    now = int(time.time())
+    with db() as c:
+        for i, ch in enumerate(chs):
+            b = chs[i + 1]['t'] if i + 1 < len(chs) else full
+            sj, ts, te = _seg_cols([[ch['t'], b]], full)
+            ttl = ch['title'] or f'{row[2] or "chapter"} {i + 1}'
+            if ch['id']:
+                c.execute("UPDATE songs SET title=?, track_num=?, duration=?, segments=?, trim_start=?, trim_end=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                          (ttl, i + 1, b - ch['t'], sj, ts, te, now, ch['id']))
+                c.execute("UPDATE album_tracks SET title=?, track_num=? WHERE song_id=?", (ttl, i + 1, ch['id']))
             else:
-                nid = str(uuid.uuid4())
+                ch['id'] = str(uuid.uuid4())
                 sync_id = str(uuid.uuid4())
                 c.execute("INSERT INTO songs (id,sync_id,title,artist,album,duration,file_path,cover_path,source,source_id,"
                           "added_at,modified_at,album_id,track_num,play_count,last_played,segments,trim_start,trim_end) "
                           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (nid, sync_id, ttl, art, album_title, dur, fpath, src[1], 'local', None,
-                           now, now, album_id, i + 1, 0, None, sj, ts, te))
-            c.execute("INSERT INTO album_tracks (id, album_id, song_id, title, artist, track_num) VALUES (?,?,?,?,?,?)",
-                      (str(uuid.uuid4()), album_id, nid, ttl, art, i + 1))
-            try:
-                _upsert_song_artists(c, nid, art, '')
-            except Exception:
-                pass
-            if sync_id:
-                _record_sync_action('song_set_album', sync_id, target2=album_id, conn=c)
-            song_ids.append((nid, art, ttl))
-        if keep_original:
-            c.execute("UPDATE songs SET chapters=?, modified_at=? WHERE id=?",
-                      (json.dumps([{'t': round(ch['t'], 6), 'title': ch['title']} for ch in chs]), now, sid))
-    if mode == 'burn' and reuse_first and not _file_in_use(fp):
+                          (ch['id'], sync_id, ttl, row[3], row[2], b - ch['t'], fp, row[4], 'local', None,
+                           row[5] or now, now, row[1], i + 1, 0, None, sj, ts, te))
+                if row[1]:
+                    c.execute("INSERT INTO album_tracks (id, album_id, song_id, title, artist, track_num) VALUES (?,?,?,?,?,?)",
+                              (str(uuid.uuid4()), row[1], ch['id'], ttl, row[3], i + 1))
+                    _record_sync_action('song_set_album', sync_id, target2=row[1], conn=c)
+                try:
+                    _upsert_song_artists(c, ch['id'], row[3] or '', '')
+                except Exception:
+                    pass
+            ch['title'] = ttl
+    keep = {ch['id'] for ch in chs}
+    removed = [i for i in sibs if i not in keep]
+    for rid in removed:
+        api_del_song(rid)
+    for ch in chs:
         try:
-            os.remove(fp)
-        except Exception:
-            pass
-    for nid, art, ttl in song_ids:
-        if nid != sid:
-            try:
-                _stats_link_song(nid, art, ttl)
-            except Exception:
-                pass
-        _trim_reanalyze(nid)
-    return jsonify({'ok': True, 'album_id': album_id, 'song_ids': [x[0] for x in song_ids]})
+            _song_play_path(ch['id'])
+        except Exception as e:
+            _log_server.warning(f'[chapters] render {ch["id"]} failed: {e}')
+        _trim_reanalyze(ch['id'])
+    return jsonify({'ok': True, 'chapters': [{'id': ch['id'], 't': ch['t'], 'title': ch['title']} for ch in chs], 'removed': removed})
 
-def _song_peaks(fp):
+
     import hashlib
     from array import array
     st = os.stat(fp)
@@ -7084,7 +7208,12 @@ def audio_src(sid):
         r = c.execute("SELECT file_path FROM songs WHERE id=?", (sid,)).fetchone()
     if not r or not r[0] or not os.path.exists(r[0]):
         return '', 404
-    return send_file(r[0], mimetype=mimetypes.guess_type(r[0])[0] or 'audio/mpeg', conditional=True)
+    try:
+        p = _src_render(r[0])
+    except Exception as e:
+        _log_server.warning(f'[audio-src] render failed for {sid}: {e}')
+        return '', 503
+    return send_file(p, mimetype=mimetypes.guess_type(p)[0] or 'audio/mpeg', conditional=True)
 
 @app.route('/audio/<sid>')
 def audio(sid):
@@ -18531,6 +18660,7 @@ textarea.inp{resize:none;min-height:40px;overflow:hidden}
 .se-chk{display:flex;align-items:center;gap:6px}
 #se-paste{min-height:70px!important;resize:vertical!important;overflow:auto!important}
 .se-qoff{padding:24px 16px;text-align:center;font:var(--type-body-medium);color:var(--color-on-surface-variant)}
+.se-tag{font:var(--type-label-large);color:var(--color-on-surface-variant);background:var(--color-surface-container-high);border-radius:999px;padding:7px 14px}
 /* add view */
 .add-panel{max-width:620px;margin:0 auto;width:100%}
 .url-preview-card{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:var(--radius-md);background:var(--color-surface-container);border:1px solid var(--color-outline-variant)}
@@ -38925,7 +39055,7 @@ function songCtx(e, sid, pid, ctx) {
 // cut mode plays the untouched file so removed parts stay audible, chapters mode plays the applied cut.
 const _audioVer = {};
 function _audioUrl(sid) {
-  if (S.se && S.se.sid === sid && S.se.mode === 'cut') return '/audio-src/' + sid;
+  if (S.se && S.se.sid === sid && S.se.mode !== 'chapters') return '/audio-src/' + sid; // cut + file modes edit on the source timeline
   return '/audio/' + sid + (_audioVer[sid] ? '?v=' + _audioVer[sid] : '');
 }
 function _seFmt(t) {
@@ -38974,7 +39104,7 @@ function _seSrc2Out(t) {
   for (const [a, b] of _seSaved()) { if (t < b) return acc + Math.max(0, t - a); acc += b - a; }
   return acc;
 }
-const _seAxis = () => S.se.mode === 'cut' ? S.se.full : _seSegsDur(_seSaved());
+const _seAxis = () => S.se.mode !== 'chapters' ? S.se.full : _seSegsDur(_seSaved());
 const _seChSig = () => JSON.stringify(S.se.chs.map(c => [Math.round(c.t * 1000), c.title]));
 const _seSegsDirty = () => JSON.stringify(S.se.segs) !== S.se.saved;
 const _seChDirty = () => _seChSig() !== S.se.chSaved;
@@ -39007,11 +39137,16 @@ function _seStart(song, info) {
   const pos = _seT();
   if (S.cur && !S.cur._gone) { try { clearTimeout(_sessionSaveTimer); api('POST', '/api/session', _sessionBody(pos)); } catch (e) {} }
   const segs = (info.segments || []).map(s => [+s[0], +s[1]]);
+  // a song that shares its file with other chapter songs opens in file mode: all of them on the file's timeline
+  const sibs = info.siblings || [];
+  const file = sibs.length > 1;
   const se = S.se = {
     sid: song.id, song, full: +info.full_duration, ff: !!info.ffmpeg, rate: 200, peaks: null,
-    segs, saved: JSON.stringify(segs), mode: 'cut', sel: segs.length === 1 ? 0 : null,
-    chs: (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})), chSaved: '',
-    v0: 0, v1: +info.full_duration, raf: 0, arm: null, wf: null,
+    segs, saved: JSON.stringify(segs), mode: file ? 'file' : 'cut', sel: !file && segs.length === 1 ? 0 : null,
+    chs: file ? sibs.map(s => ({t: +s.start, title: s.title || '', prod: '', id: s.id}))
+              : (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})),
+    chSaved: '', v0: 0, v1: +info.full_duration, raf: 0, arm: null, wf: null,
+    gone: new Set(), replace: null,
     snap: {queue: S.queue, qi: S.qi, cur: S.cur, af: S._qActiveFrom || 0, pos, playing: S.isPlaying},
   };
   se.chSaved = _seChSig();
@@ -39023,7 +39158,7 @@ function _seStart(song, info) {
     if (S.se !== se) return;
     engine.stop(); engine.invalidate(se.sid);
     S.isPlaying = false;
-    await playSong(se.song, 0, false);
+    await playSong(se.song, file ? +sibs.find(s => s.id === song.id).start : 0, false);
   });
 }
 
@@ -39033,23 +39168,36 @@ function _seEnd() {
   S.se = null;
   cancelAnimationFrame(se.raf);
   document.body.classList.remove('se-on');
-  const sn = se.snap, lib = new Map(S.library.map(s => [s.id, s]));
+  const sn = se.snap, lib = new Map(S.library.map(s => [s.id, s])), rep = se.replace;
   const fresh = s => (s && !s._qsw && !s._yt && lib.has(s.id)) ? (s._qa ? Object.assign({}, lib.get(s.id), {_qa: true}) : lib.get(s.id)) : s;
+  // a split long song becomes its chapter songs, a deleted song just drops out
+  const chapterAt = t => { let k = 0; while (k + 1 < rep.starts.length && t >= rep.starts[k + 1]) k++; return k; };
+  const expand = s => !s ? [s] : (rep && s.id === rep.id) ? rep.ids.map(id => lib.get(id)).filter(Boolean) : se.gone.has(s.id) ? [] : [fresh(s)];
   _seCmd(async () => {
     engine.stop(); engine.invalidate(se.sid);
-    S.queue = sn.queue.map(fresh); S.qi = sn.qi; S._qActiveFrom = sn.af;
-    S.cur = sn.cur ? fresh(sn.cur) : null;
+    const q = [];
+    let qi = 0, pos = sn.pos, cur = null;
+    sn.queue.forEach((s, i) => {
+      if (i === sn.qi) qi = q.length + (rep && s && s.id === rep.id ? chapterAt(sn.pos) : 0);
+      q.push(...expand(s));
+    });
+    if (sn.cur) {
+      if (rep && sn.cur.id === rep.id) { const k = chapterAt(sn.pos); cur = lib.get(rep.ids[k]) || null; pos = sn.pos - rep.starts[k]; }
+      else if (!se.gone.has(sn.cur.id)) cur = fresh(sn.cur);
+    }
+    S.queue = q; S.qi = Math.max(0, Math.min(qi, q.length - 1)); S._qActiveFrom = Math.min(sn.af, q.length);
+    S.cur = cur;
     S.isPlaying = false;
     renderQueueSidebar();
     if (!S.cur) { updatePlayerUI(null); updatePlayBtn(); updateHighlights(); return; }
     const d = S.cur.duration || 0;
-    const pos = d ? Math.min(sn.pos, Math.max(0, d - 0.5)) : sn.pos;
+    pos = d ? Math.min(pos, Math.max(0, d - 0.5)) : pos;
     S.isPlaying = !!sn.playing;
     await playSong(S.cur, pos, !!sn.playing);
   });
 }
 
-function _seLoadPeaks() {
+
   const se = S.se;
   api('GET', `/api/songs/${se.sid}/peaks`).then(r => {
     if (S.se !== se || !r || r.error) return;
@@ -39062,7 +39210,7 @@ function _seLoadPeaks() {
 // source peaks in cut mode, the applied cut joined together in chapters mode
 function _sePeaks() {
   const se = S.se;
-  if (!se.peaks || se.mode === 'cut') return se.peaks;
+  if (!se.peaks || se.mode !== 'chapters') return se.peaks;
   const key = se.saved;
   if (se._outKey === key) return se._outPk;
   const parts = _seSaved().map(([a, b]) => se.peaks.subarray(Math.floor(a * se.rate), Math.ceil(b * se.rate)));
@@ -39082,7 +39230,7 @@ function _seMount() {
     <div class="se-head">
       <div class="se-cov">${s.cover_path ? `<img src="/cover/${s.id}" alt="">` : '♪'}</div>
       <div class="se-meta"><div class="se-ttl">${esc(s.title || 'untitled')}</div><div class="se-art">${esc(s.artist || '')}</div></div>
-      <div class="se-tabs"><button class="${cut ? 'on' : ''}" onclick="_seMode('cut')">cut / trim</button><button class="${cut ? '' : 'on'}" onclick="_seMode('chapters')">chapters</button></div>
+      ${se.mode === 'file' ? `<div class="se-tag">file chapters · ${se.chs.length} songs</div>` : `<div class="se-tabs"><button class="${cut ? 'on' : ''}" onclick="_seMode('cut')">cut / trim</button><button class="${cut ? '' : 'on'}" onclick="_seMode('chapters')">chapters</button></div>`}
     </div>
     ${se.ff ? '' : '<div class="se-hint">no ffmpeg on this device, cuts and splits cant be applied here</div>'}
     <div class="se-wave"><canvas id="se-cv"></canvas></div>
@@ -39107,6 +39255,15 @@ function _seFoot() {
   const se = S.se, el = document.getElementById('se-foot');
   if (!el) return;
   const b = (lab, fn, id, cls) => `<button class="btn ${cls || 'btn-out'} mu-ripple"${id ? ` id="${id}"` : ''} onclick="${fn}">${lab}</button>`;
+  if (se.mode === 'file') {
+    el.innerHTML = `<div class="se-card"><div class="se-card-h">chapters of this file</div>
+      <div class="se-hint">each chapter is its own song in your library. moving a boundary changes both songs next to it, a removed chapter deletes its song, a new one adds a song</div>
+      <div id="se-chlist"></div>
+      <textarea class="inp" id="se-paste" spellcheck="false" placeholder="paste timestamps, eg&#10;0:00 1. New Image prod m8i&#10;2:01 2. Roach prod m8i"></textarea>
+      <div class="se-acts">${b('replace chapters from paste', '_sePaste()')}${b('save chapters', '_seSaveCh()', '', 'btn-fill')}</div></div>`;
+    _seChList();
+    return;
+  }
   if (se.mode === 'cut') {
     el.innerHTML = `<div class="se-card"><div class="se-card-h">apply</div>
       <div class="se-hint">keep file stores the ranges and plays them joined, nothing is lost. burn rewrites the file${se.segs.length > 1 ? ' (several ranges become flac)' : ''}</div>
@@ -39238,6 +39395,7 @@ function _seDelCh() {
 function _sePaste() {
   const se = S.se, el = document.getElementById('se-paste');
   const chs = _seParsePaste(el ? el.value : '').filter(c => c.t < _seAxis());
+  if (se.mode === 'file') chs.forEach((c, i) => { if (se.chs[i]) c.id = se.chs[i].id; }); // keep the existing songs (and their stats) in order
   if (!chs.length) { _showSyncToast('no timestamps found'); return; }
   se.chs = chs; se.sel = null; se.dirty = true;
   _sePanel(); _seChList();
@@ -39321,7 +39479,27 @@ async function _seApplyCuts(mode, quiet) {
   return true;
 }
 async function _seSaveCh() {
+  if (S.se.mode === 'file') return _seSaveFile();
   if (await _seFlushChapters()) _showSyncToast(S.se.chs.length ? 'chapters saved' : 'chapters cleared');
+}
+async function _seSaveFile() {
+  // file mode: every chapter is a song, saving updates / adds / removes those songs
+  const se = S.se;
+  if (!se.chs.length) { _showSyncToast('need at least one chapter'); return; }
+  const was = S.isPlaying, pos = _seT();
+  const r = await _seCall('POST', `/api/songs/${se.sid}/file-chapters`, {chapters: se.chs.map(c => ({id: c.id || null, t: c.t, title: c.title}))});
+  if (!r || S.se !== se) return;
+  const prods = new Map(se.chs.map(c => [c.title, c.prod]));
+  se.chs = r.chapters.map(c => ({t: +c.t, title: c.title || '', prod: prods.get(c.title || '') || '', id: c.id}));
+  se.chSaved = _seChSig(); se.sel = null;
+  for (const id of (r.removed || [])) se.gone.add(id);
+  if (!se.chs.some(c => c.id === se.sid)) se.sid = se.chs[0].id;
+  await _seRefresh(se.chs.map(c => c.id).concat(r.removed || []));
+  if (S.se !== se) return;
+  S.cur = se.song;
+  _showSyncToast('chapters saved');
+  await _seReload(pos, was);
+  _seMount();
 }
 async function _seSplit(mode) {
   const se = S.se, chs = se.chs.filter(c => c.t < _seAxis() - 0.05);
@@ -39336,6 +39514,7 @@ async function _seSplit(mode) {
   });
   if (!r || S.se !== se) return;
   se.chSaved = _seChSig(); se.segs = _seSaved();
+  if (r.replaced) { se.replace = {id: r.replaced, ids: r.song_ids || [], starts: chs.map(c => c.t)}; se.gone.add(r.replaced); }
   await _seRefresh([se.sid, ...(r.song_ids || [])]);
   _showSyncToast(`split into ${(r.song_ids || []).length} songs`);
   NAV.back();
@@ -39458,7 +39637,7 @@ function _seDraw() {
       rr(x0 - 2, hy, 6, 28, 3); g.fill();
       if (se.mode === 'cut') { rr(x1 - 4, hy, 6, 28, 3); g.fill(); }
     }
-    if (se.mode === 'chapters' && x1 - x0 > 18) {
+    if (se.mode !== 'cut' && x1 - x0 > 18) {
       g.fillStyle = col('--color-on-surface', '#fff'); g.font = '11px sans-serif';
       const t = String(n + 1) + (bx.key.title ? ' · ' + bx.key.title : '');
       g.save(); g.beginPath(); g.rect(x0 + 6, 0, x1 - x0 - 12, h); g.clip(); g.fillText(t, x0 + 8, pad + 14); g.restore();
@@ -39516,7 +39695,7 @@ function _seBind() {
     const st = {x: e.clientX, v0: se.v0, v1: se.v1, moved: false};
     if (hit) {
       se.sel = hit.bx.key;
-      _sePanel(); if (se.mode === 'chapters') _seChList();
+      _sePanel(); if (se.mode !== 'cut') _seChList();
     }
     se.drag = true;
     const mv = ev => {
@@ -39538,10 +39717,10 @@ function _seBind() {
       if (!st.moved && !hit) {
         const t = tAt(ev);
         const k = _seBoxes().find(b => t >= b.a && t < b.b);
-        if (k && k.key !== se.sel) { se.sel = k.key; _sePanel(); if (se.mode === 'chapters') _seChList(); }
+        if (k && k.key !== se.sel) { se.sel = k.key; _sePanel(); if (se.mode !== 'cut') _seChList(); }
         _seSeek(t);
       }
-      if (st.moved && hit && se.mode === 'chapters') _seChList();
+      if (st.moved && hit && se.mode !== 'cut') _seChList();
       se.dirty = true;
     };
     c.addEventListener('pointermove', mv); c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
