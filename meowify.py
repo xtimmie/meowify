@@ -1281,6 +1281,7 @@ def init_db():
             ('trim_end',   'REAL'),
             ('lyrics',     'TEXT'),
             ('chapters',   'TEXT'),
+            ('segments',   'TEXT'),
         ]:
             if col not in _disp_cols:
                 c.execute(f'ALTER TABLE songs ADD COLUMN {col} {defn}')
@@ -6596,6 +6597,10 @@ _trim_locks = {}
 _trim_locks_guard = threading.Lock()
 _TRIM_CACHE_KEEP = 60
 
+# segments = the kept ranges of a song's source file, [[start, end], ...] in seconds, sorted, non overlapping.
+# one range lives in trim_start / trim_end (end None = to the end of the file), more than one in the segments
+# column as json. chapters are stored in playback time, so they always line up with what actually plays.
+
 def _num(v):
     try:
         f = float(v)
@@ -6610,11 +6615,109 @@ def _file_in_use(fp, conn=None):
     with db() as c:
         return c.execute(q, (fp,)).fetchone() is not None
 
-def _trim_cut(fp, start, end):
+def _song_segs(seg_json, ts, te):
+    # kept ranges from a songs row, an end of None = to the end of the file, None = the whole file
+    segs = None
+    if seg_json:
+        try:
+            segs = [[float(a), None if b is None else float(b)] for a, b in json.loads(seg_json)]
+        except Exception:
+            segs = None
+    if not segs and (ts or te):
+        segs = [[float(ts or 0), float(te) if te else None]]
+    return segs or None
+
+def _norm_segs(segs, full):
+    if not segs:
+        return [[0.0, full]]
+    return [[a, full if b is None else min(b, full)] for a, b in segs]
+
+def _clean_segs(raw, full):
+    out = []
+    for s in (raw or []):
+        try:
+            a, b = float(s[0]), float(s[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if a != a or b != b:
+            continue
+        a, b = max(0.0, a), min(full, b)
+        if b - a >= 0.05:
+            out.append([round(a, 6), round(b, 6)])
+    out.sort()
+    merged = []
+    for a, b in out:
+        if merged and a <= merged[-1][1] + 0.0005:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+def _play_segs(segs, full):
+    # the exact form /audio renders from, so a cut made ahead of time hits the same cache entry
+    return [[0.0 if a < 0.0005 else a, None if b >= full - 0.005 else b] for a, b in segs]
+
+def _segs_identity(segs, full):
+    return len(segs) == 1 and segs[0][0] < 0.0005 and segs[0][1] >= full - 0.005
+
+def _segs_dur(segs):
+    return sum(b - a for a, b in segs)
+
+def _seg_cols(segs, full):
+    # -> (segments json, trim_start, trim_end) for the songs row
+    if _segs_identity(segs, full):
+        return None, None, None
+    ts = segs[0][0] if segs[0][0] >= 0.0005 else None
+    te = segs[-1][1] if segs[-1][1] < full - 0.005 else None
+    return (json.dumps(_play_segs(segs, full)) if len(segs) > 1 else None), ts, te
+
+def _map_out_range(segs, x, y):
+    # playback range [x, y) -> the source ranges it covers
+    out, acc = [], 0.0
+    for a, b in segs:
+        d = b - a
+        lo, hi = max(x, acc), min(y, acc + d)
+        if hi - lo > 1e-6:
+            out.append([a + lo - acc, a + hi - acc])
+        acc += d
+    return out
+
+def _out_to_src(segs, t):
+    acc = 0.0
+    for a, b in segs:
+        if t < acc + (b - a) - 1e-9:
+            return a + max(0.0, t - acc)
+        acc += b - a
+    return segs[-1][1] if segs else t
+
+def _src_to_out_snap(segs, t):
+    # source position -> playback position, a position inside a removed part snaps to where playback resumes
+    acc = 0.0
+    for a, b in segs:
+        if t < b - 1e-9:
+            return acc + max(0.0, t - a)
+        acc += b - a
+    return None
+
+def _remap_chapters(chs, old_segs, new_segs):
+    out, seen = [], set()
+    for ch in chs:
+        o = _src_to_out_snap(new_segs, _out_to_src(old_segs, float(ch.get('t') or 0)))
+        if o is None:
+            continue
+        k = round(o, 3)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append({'t': round(o, 6), 'title': ch.get('title', '')})
+    return sorted(out, key=lambda x: x['t'])
+
+def _trim_cut(fp, segs):
+    # renders the kept ranges into a cached 16-bit flac, sample accurate whatever the source format
     import hashlib
     st = os.stat(fp)
-    start = float(start or 0)
-    key = hashlib.sha1(f'{fp}|{st.st_mtime_ns}|{st.st_size}|{start:.6f}|{(-1 if end is None else end):.6f}'.encode()).hexdigest()[:20]
+    sig = ';'.join(f'{a:.6f}-{-1 if b is None else b:.6f}' for a, b in segs)
+    key = hashlib.sha1(f'{fp}|{st.st_mtime_ns}|{st.st_size}|{sig}'.encode()).hexdigest()[:20]
     d = ddir() / 'trimcache'
     d.mkdir(parents=True, exist_ok=True)
     out = d / f'{key}.flac'
@@ -6626,11 +6729,21 @@ def _trim_cut(fp, start, end):
         if out.exists() and out.stat().st_size > 0:
             return out
         tmp = d / f'{key}.part.flac'
-        cmd = ['ffmpeg', '-v', 'error', '-y', '-ss', f'{start:.6f}', '-i', str(fp)]
-        if end is not None:
-            cmd += ['-t', f'{max(0.0, end - start):.6f}']
-        cmd += ['-vn', '-map', '0:a:0', '-c:a', 'flac', '-sample_fmt', 's16', '-compression_level', '0', str(tmp)]
-        r = _subrun(cmd, capture_output=True, timeout=300)
+        if len(segs) == 1:
+            a, b = segs[0]
+            cmd = ['ffmpeg', '-v', 'error', '-y', '-ss', f'{a:.6f}', '-i', str(fp)]
+            if b is not None:
+                cmd += ['-t', f'{max(0.0, b - a):.6f}']
+            cmd += ['-vn', '-map', '0:a:0']
+        else:
+            parts = []
+            for i, (a, b) in enumerate(segs):
+                rng = f'start={a:.6f}' + ('' if b is None else f':end={b:.6f}')
+                parts.append(f'[0:a:0]atrim={rng},asetpts=PTS-STARTPTS[s{i}]')
+            fc = ';'.join(parts) + ';' + ''.join(f'[s{i}]' for i in range(len(segs))) + f'concat=n={len(segs)}:v=0:a=1[out]'
+            cmd = ['ffmpeg', '-v', 'error', '-y', '-i', str(fp), '-filter_complex', fc, '-map', '[out]']
+        cmd += ['-c:a', 'flac', '-sample_fmt', 's16', '-compression_level', '0', str(tmp)]
+        r = _subrun(cmd, capture_output=True, timeout=600)
         if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
             tmp.unlink(missing_ok=True)
             raise RuntimeError('ffmpeg cut failed: ' + (r.stderr or b'').decode('utf-8', 'replace')[-300:])
@@ -6644,13 +6757,27 @@ def _trim_cut(fp, start, end):
         pass
     return out
 
-def _burn_cut(src, dst, start, end):
+def _burn_cut(src, dst, segs):
+    # one range: stream copy (flac re-encodes losslessly so the cut stays exact). several: the joined flac render
+    # with the source tags put back, dst should be .flac then
+    err = ''
+    if len(segs) > 1:
+        cut = _trim_cut(src, segs)
+        for maps in (['-map', '0:a', '-map', '1:v?'], ['-map', '0:a']):
+            Path(dst).unlink(missing_ok=True)
+            r = _subrun(['ffmpeg', '-v', 'error', '-y', '-i', str(cut), '-i', str(src)] + maps +
+                        ['-map_metadata', '1', '-c', 'copy', str(dst)], capture_output=True, timeout=600)
+            if r.returncode == 0 and Path(dst).exists() and Path(dst).stat().st_size > 0:
+                return
+            err = (r.stderr or b'').decode('utf-8', 'replace')[-300:]
+        Path(dst).unlink(missing_ok=True)
+        raise RuntimeError('ffmpeg join failed: ' + err)
+    a, b = segs[0]
     ext = Path(dst).suffix.lower()
     codec = ['-c:a', 'flac', '-c:v', 'copy'] if ext == '.flac' else ['-c', 'copy']
-    base = ['ffmpeg', '-v', 'error', '-y', '-ss', f'{start:.6f}', '-i', str(src)]
-    if end is not None:
-        base += ['-t', f'{max(0.0, end - start):.6f}']
-    err = ''
+    base = ['ffmpeg', '-v', 'error', '-y', '-ss', f'{a:.6f}', '-i', str(src)]
+    if b is not None:
+        base += ['-t', f'{max(0.0, b - a):.6f}']
     for maps in (['-map', '0'], ['-map', '0:a']):
         Path(dst).unlink(missing_ok=True)
         r = _subrun(base + maps + ['-map_metadata', '0'] + codec + [str(dst)], capture_output=True, timeout=600)
@@ -6660,16 +6787,21 @@ def _burn_cut(src, dst, start, end):
     Path(dst).unlink(missing_ok=True)
     raise RuntimeError('ffmpeg cut failed: ' + err)
 
+def _song_play_path(sid):
+    # what /audio serves for a song: the file itself, or its rendered cut
+    with db() as c:
+        r = c.execute("SELECT file_path, segments, trim_start, trim_end FROM songs WHERE id=?", (sid,)).fetchone()
+    if not r or not r[0]:
+        return None
+    segs = _song_segs(r[1], r[2], r[3])
+    return str(_trim_cut(r[0], segs)) if segs else r[0]
+
 def _trim_reanalyze(sid):
     def _job():
         try:
-            with db() as c:
-                r = c.execute("SELECT file_path, trim_start, trim_end FROM songs WHERE id=?", (sid,)).fetchone()
-            if not r or not r[0]:
+            p = _song_play_path(sid)
+            if not p:
                 return
-            p = r[0]
-            if r[1] or r[2]:
-                p = str(_trim_cut(r[0], float(r[1] or 0), float(r[2]) if r[2] else None))
             lufs = _analyze_loudness(p)
             if lufs is not None:
                 with db() as c:
@@ -6678,22 +6810,29 @@ def _trim_reanalyze(sid):
             _log_server.warning(f'[trim] reanalyze {sid} failed: {e}')
     _analysis_pool.submit(_job)
 
-@app.route('/api/songs/<sid>/chapters', methods=['GET'])
-def api_song_chapters_get(sid):
+def _full_dur(fp):
+    try:
+        return float(get_meta(fp).get('duration') or 0)
+    except Exception:
+        return 0.0
+
+def _load_chapters(raw):
+    try:
+        return json.loads(raw) if raw else []
+    except Exception:
+        return []
+
+@app.route('/api/songs/<sid>/edit', methods=['GET'])
+def api_song_edit_get(sid):
     with db() as c:
-        row = c.execute("SELECT file_path, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
-    if not row:
+        row = c.execute("SELECT file_path, segments, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
+    if not row or not row[0] or not os.path.exists(row[0]):
         return jsonify({'error': 'not found'}), 404
-    full = None
-    try:
-        full = get_meta(row[0]).get('duration')
-    except Exception:
-        pass
-    try:
-        chs = json.loads(row[3]) if row[3] else []
-    except Exception:
-        chs = []
-    return jsonify({'trim_start': row[1], 'trim_end': row[2], 'chapters': chs, 'full_duration': full,
+    full = _full_dur(row[0])
+    if not full:
+        return jsonify({'error': 'cannot read duration'}), 500
+    segs = _norm_segs(_song_segs(row[1], row[2], row[3]), full)
+    return jsonify({'full_duration': full, 'segments': segs, 'chapters': _load_chapters(row[4]),
                     'ffmpeg': bool(shutil.which('ffmpeg'))})
 
 @app.route('/api/songs/<sid>/chapters', methods=['PUT'])
@@ -6713,94 +6852,94 @@ def api_song_chapters_put(sid):
                   (json.dumps(out) if out else None, int(time.time()), sid))
     return jsonify({'ok': True, 'chapters': out})
 
-@app.route('/api/songs/<sid>/trim', methods=['POST'])
-def api_song_trim(sid):
+@app.route('/api/songs/<sid>/cuts', methods=['POST'])
+def api_song_cuts(sid):
+    # {segments: [[start, end], ...] in source seconds, mode: virtual | burn}
     data = request.json or {}
     mode = 'burn' if data.get('mode') == 'burn' else 'virtual'
     with db() as c:
-        row = c.execute("SELECT file_path, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
+        row = c.execute("SELECT file_path, segments, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
     if not row or not row[0] or not os.path.exists(row[0]):
         return jsonify({'error': 'not found'}), 404
     fp = row[0]
-    try:
-        full = float(get_meta(fp).get('duration') or 0)
-    except Exception:
-        full = 0.0
+    full = _full_dur(fp)
     if not full:
         return jsonify({'error': 'cannot read duration'}), 500
-    start = _num(data.get('start')) if 'start' in data else row[1]
-    start = start or 0.0
-    if start < 0.0005:
-        start = 0.0
-    end = _num(data.get('end')) if 'end' in data else row[2]
-    if end is None or end >= full - 0.005:
-        end = None
-    if start >= full or (end is not None and end <= start + 0.05):
-        return jsonify({'error': 'bad range'}), 400
-    clear = start == 0.0 and end is None
+    segs = _clean_segs(data.get('segments'), full)
+    if not segs:
+        return jsonify({'error': 'nothing would be left'}), 400
+    ident = _segs_identity(segs, full)
+    old = _norm_segs(_song_segs(row[1], row[2], row[3]), full)
+    chs = _remap_chapters(_load_chapters(row[4]), old, segs)
+    has_ff = bool(shutil.which('ffmpeg'))
+    now = int(time.time())
     if mode == 'virtual':
-        if not clear and not shutil.which('ffmpeg'):
-            return jsonify({'error': 'virtual trim needs ffmpeg on this device'}), 501
-        new_dur = full if clear else (end if end is not None else full) - start
+        if not ident and not has_ff:
+            return jsonify({'error': 'cuts need ffmpeg on this device'}), 501
+        if not ident:
+            try:
+                _trim_cut(fp, _play_segs(segs, full))  # render now so the next play starts instantly instead of waiting on ffmpeg
+            except Exception as e:
+                return jsonify({'error': str(e)}), 500
+        sj, ts, te = _seg_cols(segs, full)
+        new_dur = _segs_dur(segs)
         with db() as c:
-            c.execute("UPDATE songs SET trim_start=?, trim_end=?, duration=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
-                      (None if clear else (start or None), end, new_dur, int(time.time()), sid))
+            c.execute("UPDATE songs SET segments=?, trim_start=?, trim_end=?, duration=?, chapters=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                      (sj, ts, te, new_dur, json.dumps(chs) if chs else None, now, sid))
         _trim_reanalyze(sid)
-        return jsonify({'ok': True, 'duration': new_dur})
-    if clear:
+        return jsonify({'ok': True, 'duration': new_dur, 'full_duration': full, 'segments': segs, 'chapters': chs})
+    if ident:
         return jsonify({'error': 'nothing to burn'}), 400
-    if not shutil.which('ffmpeg'):
+    if not has_ff:
         return jsonify({'error': 'burn needs ffmpeg on this device'}), 501
     with db() as c:
         others = c.execute("SELECT COUNT(*) FROM songs WHERE file_path=? AND id!=?", (fp, sid)).fetchone()[0]
     if others:
         return jsonify({'error': 'other songs share this file, burning would break them'}), 409
-    tmp = Path(fp).with_name(Path(fp).stem + '.cut' + Path(fp).suffix)
+    src = Path(fp)
+    new_fp = src if (len(segs) == 1 or src.suffix.lower() == '.flac') else src.with_name(f'{src.stem}.{uuid.uuid4().hex[:6]}.flac')
+    tmp = new_fp.with_name(new_fp.stem + '.cut' + new_fp.suffix)
     try:
-        _burn_cut(fp, tmp, start, end)
-        os.replace(tmp, fp)
+        _burn_cut(fp, tmp, _play_segs(segs, full))
+        os.replace(tmp, new_fp)
     except Exception as e:
         Path(tmp).unlink(missing_ok=True)
         return jsonify({'error': str(e)}), 500
-    hi = end if end is not None else full
-    try:
-        new_dur = float(get_meta(fp).get('duration') or 0) or (hi - start)
-    except Exception:
-        new_dur = hi - start
-    try:
-        chs = json.loads(row[3]) if row[3] else []
-    except Exception:
-        chs = []
-    chs = [{'t': round(x['t'] - start, 6), 'title': x.get('title', '')} for x in chs if start <= x['t'] < hi]
+    new_full = _full_dur(str(new_fp)) or _segs_dur(segs)
     with db() as c:
-        c.execute("UPDATE songs SET trim_start=NULL, trim_end=NULL, duration=?, chapters=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
-                  (new_dur, json.dumps(chs) if chs else None, int(time.time()), sid))
+        c.execute("UPDATE songs SET file_path=?, segments=NULL, trim_start=NULL, trim_end=NULL, duration=?, chapters=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                  (str(new_fp), new_full, json.dumps(chs) if chs else None, now, sid))
+    if str(new_fp) != fp:
+        try:
+            os.remove(fp)
+        except Exception:
+            pass
     _trim_reanalyze(sid)
-    return jsonify({'ok': True, 'duration': new_dur})
+    return jsonify({'ok': True, 'duration': new_full, 'full_duration': new_full, 'segments': [[0.0, new_full]], 'chapters': chs})
 
 @app.route('/api/songs/<sid>/split-chapters', methods=['POST'])
 def api_song_split_chapters(sid):
+    # {chapters: [{t, title, artist?}] in playback time, mode, album_title, artist, keep_original}
     data = request.json or {}
     mode = 'burn' if data.get('mode') == 'burn' else 'virtual'
     keep_original = bool(data.get('keep_original', False))
     with db() as c:
-        src = c.execute("SELECT file_path, cover_path, artist, title FROM songs WHERE id=?", (sid,)).fetchone()
+        src = c.execute("SELECT file_path, cover_path, artist, title, segments, trim_start, trim_end FROM songs WHERE id=?", (sid,)).fetchone()
     if not src or not src[0] or not os.path.exists(src[0]):
         return jsonify({'error': 'not found'}), 404
     if not shutil.which('ffmpeg'):
         return jsonify({'error': 'splitting needs ffmpeg on this device'}), 501
     fp = src[0]
-    try:
-        full = float(get_meta(fp).get('duration') or 0)
-    except Exception:
-        full = 0.0
+    full = _full_dur(fp)
     if not full:
         return jsonify({'error': 'cannot read duration'}), 500
+    segs = _norm_segs(_song_segs(src[4], src[5], src[6]), full)
+    out_dur = _segs_dur(segs)
     chs = []
     for ch in (data.get('chapters') or []):
         ch = ch or {}
         t = _num(ch.get('t'))
-        if t is None or t >= full:
+        if t is None or t >= out_dur - 0.05:
             continue
         chs.append({'t': t, 'title': str(ch.get('title') or '').strip()[:200], 'artist': str(ch.get('artist') or '').strip()})
     chs.sort(key=lambda x: x['t'])
@@ -6809,24 +6948,22 @@ def api_song_split_chapters(sid):
     for a, b in zip(chs, chs[1:]):
         if b['t'] - a['t'] < 0.05:
             return jsonify({'error': 'chapters too close together'}), 400
-    end_all = _num(data.get('end'))
-    if end_all is None or end_all > full:
-        end_all = full
-    segs = []
+    parts = []
     for i, ch in enumerate(chs):
-        segs.append((ch, ch['t'], chs[i + 1]['t'] if i + 1 < len(chs) else end_all))
+        y = chs[i + 1]['t'] if i + 1 < len(chs) else out_dur
+        parts.append((ch, _map_out_range(segs, ch['t'], y), y - ch['t']))
     album_title = (data.get('album_title') or src[3] or 'untitled').strip()
     album_artist = (data.get('artist') or src[2] or '').strip()
     ext = Path(fp).suffix
     reuse_first = not keep_original
-    new_files = [None] * len(segs)
+    new_files = [None] * len(parts)
     if mode == 'burn':
         mkdirs()
         made = []
         try:
-            for i, (ch, s, e) in enumerate(segs):
-                dest = mdir() / f"{uuid.uuid4()}{ext}"
-                _burn_cut(fp, dest, s, e if e < full - 0.01 else None)
+            for i, (ch, rngs, _d) in enumerate(parts):
+                dest = mdir() / f"{uuid.uuid4()}{ext if len(rngs) == 1 else '.flac'}"
+                _burn_cut(fp, dest, _play_segs(rngs, full))
                 made.append(dest)
                 try:
                     write_meta(str(dest), ch['title'] or f'{album_title} {i + 1}', ch['artist'] or album_artist, album_title, i + 1)
@@ -6837,6 +6974,12 @@ def api_song_split_chapters(sid):
             for p in made:
                 Path(p).unlink(missing_ok=True)
             return jsonify({'error': str(ex)}), 500
+    else:
+        for _c, rngs, _d in parts:
+            try:
+                _trim_cut(fp, _play_segs(rngs, full))
+            except Exception as ex:
+                return jsonify({'error': str(ex)}), 500
     now = int(time.time())
     album_id = data.get('album_id') or str(uuid.uuid4())
     song_ids = []
@@ -6844,31 +6987,29 @@ def api_song_split_chapters(sid):
         if not c.execute("SELECT 1 FROM albums WHERE id=?", (album_id,)).fetchone():
             c.execute("INSERT INTO albums (id,title,artist,cover_path,source,created_at) VALUES (?,?,?,?,?,?)",
                       (album_id, album_title, album_artist, src[1], 'local', now))
-        for i, (ch, s, e) in enumerate(segs):
+        for i, (ch, rngs, dur) in enumerate(parts):
             ttl = ch['title'] or f'{album_title} {i + 1}'
             art = ch['artist'] or album_artist
-            dur = e - s
             if mode == 'burn':
-                fpath, ts, te = new_files[i], None, None
+                fpath, sj, ts, te = new_files[i], None, None, None
             else:
                 fpath = fp
-                ts = s if s > 0 else None
-                te = e if e < full - 0.01 else None
+                sj, ts, te = _seg_cols(rngs, full)
             if i == 0 and reuse_first:
                 nid = sid
                 sync_id = c.execute("SELECT sync_id FROM songs WHERE id=?", (sid,)).fetchone()[0]
                 c.execute("UPDATE album_tracks SET song_id=NULL WHERE song_id=?", (sid,))
                 c.execute("UPDATE songs SET title=?, artist=?, album=?, album_id=?, track_num=?, duration=?, file_path=?, "
-                          "trim_start=?, trim_end=?, chapters=NULL, loudness_lufs=NULL, modified_at=? WHERE id=?",
-                          (ttl, art, album_title, album_id, i + 1, dur, fpath, ts, te, now, sid))
+                          "segments=?, trim_start=?, trim_end=?, chapters=NULL, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                          (ttl, art, album_title, album_id, i + 1, dur, fpath, sj, ts, te, now, sid))
             else:
                 nid = str(uuid.uuid4())
                 sync_id = str(uuid.uuid4())
                 c.execute("INSERT INTO songs (id,sync_id,title,artist,album,duration,file_path,cover_path,source,source_id,"
-                          "added_at,modified_at,album_id,track_num,play_count,last_played,trim_start,trim_end) "
-                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          "added_at,modified_at,album_id,track_num,play_count,last_played,segments,trim_start,trim_end) "
+                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (nid, sync_id, ttl, art, album_title, dur, fpath, src[1], 'local', None,
-                           now, now, album_id, i + 1, 0, None, ts, te))
+                           now, now, album_id, i + 1, 0, None, sj, ts, te))
             c.execute("INSERT INTO album_tracks (id, album_id, song_id, title, artist, track_num) VALUES (?,?,?,?,?,?)",
                       (str(uuid.uuid4()), album_id, nid, ttl, art, i + 1))
             try:
@@ -6881,7 +7022,7 @@ def api_song_split_chapters(sid):
         if keep_original:
             c.execute("UPDATE songs SET chapters=?, modified_at=? WHERE id=?",
                       (json.dumps([{'t': round(ch['t'], 6), 'title': ch['title']} for ch in chs]), now, sid))
-    if mode == 'burn' and reuse_first and fp and not _file_in_use(fp):
+    if mode == 'burn' and reuse_first and not _file_in_use(fp):
         try:
             os.remove(fp)
         except Exception:
@@ -6952,7 +7093,7 @@ def audio(sid):
     if sid.startswith('ytg_'): return _yt_stream_response(_yt_ghost_vid(sid[4:]) or '')
     with db() as c:
         row = c.execute(
-            "SELECT file_path, cover_path, title, artist, album, source, source_id, sync_id, trim_start, trim_end FROM songs WHERE id=?",
+            "SELECT file_path, cover_path, title, artist, album, source, source_id, sync_id, trim_start, trim_end, segments FROM songs WHERE id=?",
             (sid,)
         ).fetchone()
     if not row:
@@ -6987,13 +7128,16 @@ def audio(sid):
             except Exception as _e:
                 _log_server.warning(f'[audio]   mdir() list failed: {_e}')
         return '', 404
-    if row[8] or row[9]:
+    segs = _song_segs(row[10], row[8], row[9])
+    if segs:
         try:
-            cut = _trim_cut(fp, float(row[8] or 0), float(row[9]) if row[9] else None)
-            return send_file(str(cut), mimetype='audio/flac', conditional=True)
+            cut = _trim_cut(fp, segs)
         except Exception as _e:
             _log_server.warning(f'[audio] trim cut failed for {sid}: {_e}')
             return '', 503
+        resp = send_file(str(cut), mimetype='audio/flac', conditional=True)
+        resp.headers['Cache-Control'] = 'no-cache'
+        return resp
     return send_file(fp, mimetype=mimetypes.guess_type(fp)[0] or 'audio/mpeg', conditional=True)
 
 @app.route('/cover/<sid>')
@@ -18358,19 +18502,35 @@ input[type=range].vol{
 }
 .inp:focus{border-color:var(--color-primary)}
 textarea.inp{resize:none;min-height:40px;overflow:hidden}
-.mbox:has(#te-root){width:min(980px,96vw);max-width:96vw}
-#te-root{display:flex;flex-direction:column;gap:8px}
-#te-cv{width:100%;height:150px;display:block;border-radius:var(--radius-md);background:var(--color-surface-container-high);touch-action:none;cursor:crosshair}
-.te-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font:var(--type-label-medium);color:var(--color-on-surface-variant)}
-.te-sec{font:var(--type-title-small);margin-top:8px}
-.te-row{display:flex;align-items:center;gap:4px;padding:3px 6px;border-radius:var(--radius-md);border:1px solid transparent}
-.te-row.on{border-color:var(--color-primary)}
-.te-lab{width:28px;flex:none;font:var(--type-label-medium);color:var(--color-on-surface-variant)}
-.te-time{flex:none!important;width:112px;padding:6px 8px!important;font-variant-numeric:tabular-nums;text-align:center}
-.te-ttl{min-width:0;padding:6px 10px!important}
-.te-prod{font:var(--type-label-small);color:var(--color-on-surface-variant);white-space:nowrap;max-width:30%;overflow:hidden;text-overflow:ellipsis}
-.te-acts{display:flex;gap:6px;flex-wrap:wrap}
-#te-paste{min-height:70px!important;resize:vertical!important;overflow:auto!important}
+.se-page{display:flex;flex-direction:column;gap:12px;padding:12px 16px 32px;max-width:1100px}
+.se-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.se-cov{width:48px;height:48px;border-radius:var(--radius-md);overflow:hidden;background:var(--color-surface-container-high);display:flex;align-items:center;justify-content:center;flex:none}
+.se-cov img{width:100%;height:100%;object-fit:cover;display:block}
+.se-meta{flex:1;min-width:0}.se-ttl{font:var(--type-title-medium);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.se-art{font:var(--type-body-small);color:var(--color-on-surface-variant)}
+.se-tabs{display:flex;background:var(--color-surface-container-high);border-radius:999px;padding:3px;gap:2px}
+.se-tabs button{border:0;background:none;color:var(--color-on-surface-variant);font:var(--type-label-large);padding:7px 14px;border-radius:999px;cursor:pointer}
+.se-tabs button.on{background:var(--color-primary);color:var(--color-on-primary)}
+.se-wave{border-radius:var(--radius-lg);background:var(--color-surface-container);overflow:hidden}
+#se-cv{width:100%;height:170px;display:block;touch-action:none;cursor:crosshair}
+.se-bar,.se-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.se-end{justify-content:flex-end}
+.se-time{font:var(--type-label-large);font-variant-numeric:tabular-nums;color:var(--color-on-surface-variant)}
+.se-card{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:var(--radius-lg);background:var(--color-surface-container)}
+.se-card-h{font:var(--type-title-small)}
+.se-hint{font:var(--type-body-small);color:var(--color-on-surface-variant)}.se-pad{padding:4px 2px}
+.se-field,.se-row{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.se-lab{width:40px;flex:none;font:var(--type-label-medium);color:var(--color-on-surface-variant)}
+.se-tin{flex:none!important;width:118px;padding:6px 8px!important;font-variant-numeric:tabular-nums;text-align:center}
+.se-ttlin{flex:1;min-width:120px;padding:6px 10px!important}
+.se-wide{padding:0 8px!important;width:auto!important}
+.se-prod{font:var(--type-label-small);color:var(--color-on-surface-variant);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40%}
+.se-chrow{display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:var(--radius-md);cursor:pointer}
+.se-chrow:hover{background:var(--color-surface-container-high)}.se-chrow.on{outline:2px solid var(--color-primary)}
+.se-chn{width:22px;color:var(--color-on-surface-variant);font:var(--type-label-medium)}.se-cht{font-variant-numeric:tabular-nums;font:var(--type-label-medium);width:84px}
+.se-chname{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.se-chk{display:flex;align-items:center;gap:6px}
+#se-paste{min-height:70px!important;resize:vertical!important;overflow:auto!important}
+.se-qoff{padding:24px 16px;text-align:center;font:var(--type-body-medium);color:var(--color-on-surface-variant)}
 /* add view */
 .add-panel{max-width:620px;margin:0 auto;width:100%}
 .url-preview-card{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:var(--radius-md);background:var(--color-surface-container);border:1px solid var(--color-outline-variant)}
@@ -19406,12 +19566,12 @@ body.select-mode #app:not(.mobile) #vc .sel-reorderable :is(.song-row-mobile,.so
   </div>
 
 
-  <div id="player" class="ui-topbar" onclick="if(isMobile()&&!event.target.closest('button,.playbtn'))toggleNowPlaying();">
+  <div id="player" class="ui-topbar" oncontextmenu="if(S.cur&&!event.target.closest('input,textarea')){event.preventDefault();event.stopPropagation();songCtx(event,S.cur.id,'',{src:'np'})}" onclick="if(isMobile()&&!event.target.closest('button,.playbtn'))toggleNowPlaying();">
     <div id="mob-seek" role="slider" aria-label="seek position">
       <div id="mob-seek-fill"></div>
       <div id="mob-seek-thumb"></div>
     </div>
-    <div class="p-left" id="p-left-area" oncontextmenu="if(S.cur){event.preventDefault();event.stopPropagation();songCtx(event,S.cur.id,'')}">
+    <div class="p-left" id="p-left-area">
       <div class="p-cover" id="pcov">♪</div>
       <div class="p-info">
         <div class="p-title" id="ptitle">-</div>
@@ -21039,8 +21199,9 @@ class AudioEngine {
     if (!this._fetchACs) this._fetchACs = {};
     const ac = new AbortController();
     this._fetchACs[sid] = ac;
+    const inv0 = this._inv ? (this._inv[sid] | 0) : 0;
     const p = (async () => {
-      const r = await fetch('/audio/' + sid, { signal: ac.signal });
+      const r = await fetch(_audioUrl(sid), { signal: ac.signal });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const ab = await r.arrayBuffer();
       const buf = await new Promise((res, rej) =>
@@ -21056,6 +21217,7 @@ class AudioEngine {
           if (!protected_.has(k)) { delete this._cache[k]; break; }
         }
       }
+      if ((this._inv ? (this._inv[sid] | 0) : 0) !== inv0) return buf; // invalidated while decoding, dont cache stale audio
       this._cache[sid] = buf;
       return buf;
     })().finally(() => {
@@ -21071,6 +21233,19 @@ class AudioEngine {
       this._fetchACs[sid].abort();
       delete this._fetchACs[sid];
     }
+  }
+
+  invalidate(sid) {
+    // the audio behind this id changed (cut, burn, editor source switch): drop every copy of the old one
+    if (!sid) return;
+    if (!this._inv) this._inv = {};
+    this._inv[sid] = (this._inv[sid] | 0) + 1;
+    this._abortFetch(sid);
+    if (this._pending) delete this._pending[sid];
+    this._decoding?.delete(sid);
+    delete this._cache[sid];
+    if (this.nxt && this.nxt.songId === sid) this._stopNxt();
+    if (this._pausedId === sid) { this._pausedBuf = null; this._pausedAt = 0; this._pausedId = null; }
   }
 
   preload(sid) {
@@ -21422,7 +21597,7 @@ class AudioEngine {
       };
       this._stream = streamState;
 
-      el.src = '/audio/' + sid;
+      el.src = _audioUrl(sid);
 
       // 'waiting' covers the common "ran out of buffered data" stall; 'stalled'
       // covers the rarer "data unexpectedly stopped arriving" case (spec
@@ -23160,7 +23335,7 @@ function getNextSong() {
   return S.queue[ni];
 }
 
-function getNextId() { if (S.lyrEdit) return null; const _n = getNextSong(); return (_n && !_n._gone) ? _n.id : null; }
+function getNextId() { if (S.lyrEdit || S.se) return null; const _n = getNextSong(); return (_n && !_n._gone) ? _n.id : null; }
 
 function prefetchLyricsForSong(song) {
   if (!song) return;
@@ -23335,6 +23510,7 @@ function _prefetchMvForSongImpl(song) {
       lyrEditGuard(() => _enqueueCmd(async () => { S.cur = tCur; S.qi = tQi; await playSong(song, offset, _forcePlay); }));
       return;
     }
+    if (S.se && song && song.id !== S.se.sid) { _showSyncToast('finish editing first, the queue is paused'); return; }
     if (_playLock) { console.warn('playSong reentrance blocked - queue logic bug', song?.id); return; }
     if (song && song._gone) {
       // live sync: a queue row this device doesnt have, play the next one that it does
@@ -23534,6 +23710,7 @@ function onSongEnd(scheduledNid) {
 }
 
 async function _doOnSongEnd(scheduledNid) {
+  if (S.se && S.cur && S.se.sid === S.cur.id) { S.isPlaying = false; await playSong(S.cur, 0, false); return; }
   if (S.lyrEdit && S.cur && S.lyrEdit.sid === S.cur.id) {
     if (_lyrEdDirty()) {
       // song ended while editing with unsaved changes: park on the edited song (paused, seekbar at the end), ask, then advance
@@ -23769,6 +23946,7 @@ async function togglePlay() {
 
 async function prevSong() {
   if (S.ghost) { _liveGhostSkip(-1); return; }
+  if (S.se) { _seSeek(0); return; }
   _enqueueCmd(async () => {
     try {
       const _skippedSong = S.cur;
@@ -23835,6 +24013,7 @@ async function prevSong() {
 
 async function nextSong() {
   if (S.ghost) { _liveGhostSkip(1); return; }
+  if (S.se) { _showSyncToast('the queue is paused while editing'); return; }
   if (S.lyrEdit && S.cur && S.lyrEdit.sid === S.cur.id) { lyrEditGuard(() => nextSong()); return; }
   _enqueueCmd(async () => {
     try {
@@ -25288,6 +25467,7 @@ function _setViewRaw(v, pid, aid) {
   window._syncVcFade?.();
   // destroy vlist when leaving - its container will be gone after next render
   if (v !== 'library' && S._vlist) { S._vlist.destroy(); S._vlist = null; }
+  if (S.view === 'songedit' && v !== 'songedit') _seEnd(); // leaving the editor any way puts playback back
   if (S.view === 'settings' && v !== 'settings') window.resetGear?.();
   if (v === 'settings') window.animateGear?.();
   S.view = v;
@@ -25345,6 +25525,8 @@ function _setViewRaw(v, pid, aid) {
         <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" style="display:block"><path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/></svg>
       </button>`;
     renderStats();
+  } else if (v === 'songedit' && aid) {
+    renderSongEdit(aid);
   } else if (v === 'settings') {
     window._settingsSection = _navPending.section;
     window._settingsSub = _navPending.sub;
@@ -26377,7 +26559,7 @@ function renderNowPlaying(_preArg) {
     + '</div>'
   ) : '';
   const _mvBtnHtml = ''; // no longer used; controls are in _mvCtrlHtml
-  const covHtml = `<div class="np-cover-wrap"><div class="np-cover-col" oncontextmenu="event.preventDefault();event.stopPropagation();if(S.cur)songCtx(event,S.cur.id,'')">
+  const covHtml = `<div class="np-cover-wrap"><div class="np-cover-col" oncontextmenu="event.preventDefault();event.stopPropagation();if(S.cur)songCtx(event,S.cur.id,'',{src:'np'})">
     <div class="np-cover-inner" id="np-cover-inner" style="position:relative"${_npCovSrc ? ` onclick="openCoverLightbox('${_npCovSrc}')"` : ''}>${covInner}${_mvOverlayHtml}${_mvCtrlHtml}</div>
     <div class="np-info" id="np-info-block">
       <div class="np-title">${esc(song.title || 'untitled')}</div>
@@ -29739,7 +29921,7 @@ document.addEventListener('contextmenu', e => {
   if (!row || row.classList.contains('drag-spacer') || row.dataset.qsw) return;
   const qi = (S.shuffle && S.shuffleMode === 'chaos') ? S.qi : parseInt(row.dataset.qi);
   if (!(qi >= 0)) return;
-  songCtx(e, row.dataset.id, '', { qi });
+  songCtx(e, row.dataset.id, '', { src: 'queue', qi });
 }, true);
 
 function _queueRowClick(row, e) {
@@ -30418,6 +30600,14 @@ function renderQueueSidebar() {
   _barHeightCacheDirty = true;
   const inner = document.getElementById('queue-inner');
   if (!inner) return;
+  if (S.se) {
+    if (_qvlist) { _qvlist.destroy(); _qvlist = null; }
+    _qSig = null; _qAddAnim = null;
+    const _qc = document.getElementById('qs-count');
+    if (_qc) _qc.textContent = '';
+    inner.innerHTML = `<div class="se-qoff">queue is paused while editing<br><b>${esc(S.se.song.title || 'untitled')}</b></div>`;
+    return;
+  }
 
   // chaos mode: show history + current + pre-picked next
   if (S.shuffle && S.shuffleMode === 'chaos') {
@@ -32053,7 +32243,7 @@ function _liveQueueBody() {
 
 // called from saveSession() (every real event + every 500ms while playing) and from a 400ms timer
 function _liveCheck(force) {
-  if (!LIVE.on || LIVE.applying || !S.cur) return;
+  if (!LIVE.on || LIVE.applying || !S.cur || S.se) return;
   const now = Date.now();
   if (!force && (now < LIVE.mute || now - LIVE.lastChk < 100)) return;
   LIVE.lastChk = now;
@@ -32288,7 +32478,7 @@ async function _liveSettle(song, pos, dur, produce, ghost, d, rcv) {
 
 async function _liveApply(pk) {
   const d = pk.doc;
-  if (!d || !S.library.length) return;
+  if (!d || !S.library.length || S.se) return;
   if (!S.ghost) { const _w0 = Date.now(); while ((_cmdRunning || _cmdQueue.length) && Date.now() - _w0 < 4000) await _liveSleep(40); }
   if (d.ts && d.ts < LIVE.floor) return; // older than our own last local action (takeover, play, pause, song change)
   LIVE.applying = true;
@@ -32601,6 +32791,7 @@ window.addEventListener('pagehide', () => {
 });
 
 function saveSession() {
+  if (S.se) return; // the editor's stand in queue is never saved, the session keeps what was playing before
   try { _liveCheck(); } catch (e) {}
   clearTimeout(_sessionSaveTimer);
   _sessionSaveTimer = setTimeout(async () => {
@@ -38671,15 +38862,19 @@ async function toggleQueueSkip(ids, val) {
   }
 }
 
-function songCtx(e, sid, pid, qctx) {
+function songCtx(e, sid, pid, ctx) {
   e.preventDefault();
   e.stopPropagation();
+  // one menu for every place a song shows up. ctx.src: list (default, pid = playlist when inside one), queue (ctx.qi), np (now playing / player bar)
+  const src = (ctx && (ctx.src || (ctx.qi != null ? 'queue' : ''))) || 'list';
+  const qctx = src === 'queue' ? ctx : null;
   const items = [];
-  const song = S.library.find(s => s.id === sid) || (qctx && S.queue.find(s => s.id === sid));
+  const find = id => S.library.find(s => s.id === id) || (src !== 'list' && S.queue.find(s => s.id === id)) || (S.cur && S.cur.id === id ? S.cur : null);
+  const song = find(sid);
   if (!song) return;
-  const _selSet = qctx ? (S.qSelectMode ? S.qSelected : new Set()) : S.selected;
+  const _selSet = src === 'queue' ? (S.qSelectMode ? S.qSelected : new Set()) : src === 'np' ? new Set() : S.selected;
   const ids = _selSet.size > 0 && _selSet.has(sid) ? [..._selSet] : [sid];
-  const songs = ids.map(id => S.library.find(s => s.id === id) || (qctx && S.queue.find(s => s.id === id))).filter(Boolean);
+  const songs = ids.map(find).filter(Boolean);
   const multi = ids.length > 1;
 
   const ICON_PLAY_NEXT = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><line x1="19" y1="4" x2="19" y2="20"></line><polygon points="1,5 11,12 1,19"></polygon><polygon points="10,5 18,12 10,19"></polygon></svg>';
@@ -38712,7 +38907,7 @@ function songCtx(e, sid, pid, qctx) {
   if (!multi) items.push({icon:'<svg viewBox="0 0 28 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="display:block" shape-rendering="geometricPrecision"><circle cx="12" cy="12" r="11" stroke-dasharray="54 15" stroke-dashoffset="-12"></circle><path d="M 21 10.5 L 23 12.5 L 25 10.5" fill="none" style="transform: rotate(355deg);transform-origin: 12px 12px;"></path></svg>', label:'rescan metadata', fn:()=> rescanSong(sid)});
   if (multi) items.push({icon:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="1em" height="1em"><path fill="currentColor" d="M12.897 1.235c-.36.001-.722.013-1.08.017-.218-.028-.371.225-.352.416-.035 1.012.023 2.025-.016 3.036-.037.841-.555 1.596-1.224 2.08-.5.345-1.118.435-1.671.663.121.78.434 1.556 1.057 2.07 1.189 1.053 3.224.86 4.17-.426.945-1.071.453-2.573.603-3.854.286-.48.937-.132 1.317-.49-.34-1.249-.81-2.529-1.725-3.472a11.125 11.125 0 00-1.08-.04zm-10.42.006C.53 2.992-.386 5.797.154 8.361c.384 2.052 1.682 3.893 3.45 4.997.134-.23.23-.476.09-.73-.95-2.814-.138-6.119 1.986-8.19.014-.986.043-1.976-.003-2.961l-.188-.214c-1.003-.051-2.008 0-3.01-.022zm17.88.055l-.205.356c.265.938.6 1.862.72 2.834.58 3.546-.402 7.313-2.614 10.14-1.816 2.353-4.441 4.074-7.334 4.773-2.66.66-5.514.45-8.064-.543-.068.079-.207.237-.275.318 2.664 2.629 6.543 3.969 10.259 3.498 3.075-.327 5.995-1.865 8.023-4.195 1.935-2.187 3.083-5.07 3.125-7.992.122-3.384-1.207-6.819-3.636-9.19z"/></svg>', label:`auto-fix genius (${ids.length})`, fn:()=> bulkGeniusFix(ids)});
   items.push({sep:true});
-  if (!multi && !qctx) items.splice(items.length - 1, 0, {icon:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.1" y2="15.9"/><line x1="14.5" y1="14.5" x2="20" y2="20"/><line x1="8.1" y1="8.1" x2="12" y2="12"/></svg>', label:'trim / chapters', fn:()=> trimEditor(sid)});
+  if (!multi) items.splice(items.length - 1, 0, {icon:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.1" y2="15.9"/><line x1="14.5" y1="14.5" x2="20" y2="20"/><line x1="8.1" y1="8.1" x2="12" y2="12"/></svg>', label: S.se && S.se.sid === sid ? 'back to audio editor' : 'edit audio', fn:()=> songEditor(sid)});
   items.push({icon: ICON_DELETE, label: multi ? `delete (${ids.length})` : 'delete from library', err:true, fn:()=> multi ? bulkDelete() : delSong(sid)});
   if (qctx) {
     // queue flavour: play jumps inside the queue, list-only and selection-bound items go, remove from queue joins
@@ -38725,25 +38920,34 @@ function songCtx(e, sid, pid, qctx) {
     const _ix = items.findIndex(it => it.sep);
     items.splice(_ix < 0 ? items.length : _ix, 0, {icon: ICON_REMOVE, label: multi ? `remove from queue (${ids.length})` : 'remove from queue', fn: () => _removeQueueRowsAt(qctx.qi, sid)});
   }
+  if (S.se) for (let k = items.length - 1; k >= 0; k--) { if (/^(play|add to queue|remove from queue)/.test(items[k].label || '')) items.splice(k, 1); } // queue actions would only touch the editor's stand in queue
   showCtx(e, items);
 }
 
-// ── trim / chapters editor ────────────────────────────────────────────────
-let TE = null;
-function _teFmt(t) {
+// ── audio editor page (cut / trim + chapters) ─────────────────────────────
+// opening it is a real page (view 'songedit', aid = song id) pushed on the nav stack, so back / tabs / transitions work
+// like everywhere else. while the page is up the editor owns playback: the queue, position and play state are put
+// aside, the edited song becomes the only thing playing, and leaving the page (any way) puts all of it back.
+// cut mode plays the untouched file so removed parts stay audible, chapters mode plays the applied cut.
+const _audioVer = {};
+function _audioUrl(sid) {
+  if (S.se && S.se.sid === sid && S.se.mode === 'cut') return '/audio-src/' + sid;
+  return '/audio/' + sid + (_audioVer[sid] ? '?v=' + _audioVer[sid] : '');
+}
+function _seFmt(t) {
   if (t == null || !isFinite(t)) return '';
   const ms = Math.round(Math.max(0, t) * 1000);
   const h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000) % 60, s = Math.floor(ms / 1000) % 60, r = ms % 1000;
   return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0') + '.' + String(r).padStart(3, '0');
 }
-function _teParse(v) {
+function _seParse(v) {
   v = String(v || '').trim().replace(',', '.');
   if (!v) return null;
   const p = v.split(':');
   if (p.length > 3 || p.some(x => x === '' || isNaN(+x))) return null;
   return p.reduce((a, x) => a * 60 + +x, 0);
 }
-function _teParsePaste(txt) {
+function _seParsePaste(txt) {
   const out = [];
   for (const ln of String(txt || '').split(/\r?\n/)) {
     const m = ln.match(/^\s*\[?((?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d+)?)\]?\s*[-–—]?\s*(.*)$/);
@@ -38751,315 +38955,617 @@ function _teParsePaste(txt) {
     let rest = m[2].replace(/^\d+\s*[.)\-]\s*/, '').trim(), prod = '';
     const pm = rest.match(/^(.*?)\s+\(?prod\.?\s+(?:by\s+)?(.+?)\)?$/i);
     if (pm) { rest = pm[1].trim(); prod = pm[2].trim(); }
-    const t = _teParse(m[1]);
+    const t = _seParse(m[1]);
     if (t != null) out.push({t, title: rest, prod});
   }
   return out.sort((a, b) => a.t - b.t);
 }
-async function _teCall(method, path, body) {
+async function _seCall(method, path, body) {
   let r;
   try { r = await api(method, path, body); } catch (e) { _showSyncToast(String(e && e.message || e)); return null; }
   if (!r || r.error) { _showSyncToast((r && r.error) || 'failed'); return null; }
   return r;
 }
-async function trimEditor(sid) {
+const _seCmd = fn => new Promise(res => _enqueueCmd(async () => { try { await fn(); } finally { res(); } }));
+const _seT = () => engine._pausedBuf ? (engine._pausedAt || 0) : (engine.curTime || 0);
+const _seSegsDur = segs => segs.reduce((a, s) => a + s[1] - s[0], 0);
+const _seSaved = () => JSON.parse(S.se.saved);
+function _seOut2Src(t) {
+  let acc = 0;
+  for (const [a, b] of _seSaved()) { if (t < acc + (b - a)) return a + Math.max(0, t - acc); acc += b - a; }
+  return t;
+}
+function _seSrc2Out(t) {
+  let acc = 0;
+  for (const [a, b] of _seSaved()) { if (t < b) return acc + Math.max(0, t - a); acc += b - a; }
+  return acc;
+}
+const _seAxis = () => S.se.mode === 'cut' ? S.se.full : _seSegsDur(_seSaved());
+const _seChSig = () => JSON.stringify(S.se.chs.map(c => [Math.round(c.t * 1000), c.title]));
+const _seSegsDirty = () => JSON.stringify(S.se.segs) !== S.se.saved;
+const _seChDirty = () => _seChSig() !== S.se.chSaved;
+
+// entry point, every song context menu uses this
+function songEditor(sid) {
+  if (S.se) { if (S.se.sid === sid && S.view !== 'songedit') setView('songedit', null, sid); else if (S.se.sid !== sid) _showSyncToast('finish the current edit first'); return; }
+  if (S.lyrEdit) { _showSyncToast('close the lyrics editor first'); return; }
+  if (S.ghost) { _showSyncToast('stop listening along first'); return; }
+  if (S.nowPlayingOpen) toggleNowPlaying();
+  setView('songedit', null, sid);
+}
+
+async function renderSongEdit(sid) {
+  const vc = document.getElementById('vc');
   const song = S.library.find(s => s.id === sid);
-  if (!song) return;
-  const info = await _teCall('GET', `/api/songs/${sid}/chapters`);
-  if (!info) return;
-  const dur = +info.full_duration || 0;
-  if (!dur) { _showSyncToast('cant read the length of this song'); return; }
-  if (TE && TE.audio) TE.audio.pause();
-  TE = {sid, dur, rate: 200, peaks: null, v0: 0, v1: dur, inT: +info.trim_start || 0, outT: +info.trim_end || dur,
-        chs: (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})), sel: null,
-        head: +info.trim_start || 0, audio: null, raf: 0, arm: null};
-  const b = (lab, fn, id, cls) => `<button class="btn ${cls || 'btn-out'} mu-ripple"${id ? ` id="${id}"` : ''} onclick="${fn}">${lab}</button>`;
-  const ff = info.ffmpeg ? '' : `<div class="te-bar">no ffmpeg on this device, trim / split wont work here</div>`;
-  showModal('trim & chapters', `<div id="te-root">${ff}
-    <canvas id="te-cv"></canvas>
-    <div class="te-bar">${b('▶', '_teToggle()', 'te-play')}<span id="te-range"></span><span style="flex:1"></span>${b('−', '_teZoom(2)')}${b('+', '_teZoom(0.5)')}${b('fit', '_teView(0,TE.dur);_teDraw()')}${b('chapter at playhead', '_teAddCh()')}${b('selected → playhead', '_teSelToHead()')}</div>
-    <div class="te-sec">trim</div>
-    <div id="te-trim"></div>
-    <div class="te-acts">${b('apply trim (keep file)', "_teTrim('virtual')", '', 'btn-fill')}${b('burn into file', "_teTrim('burn')", 'te-burn')}${b('reset trim', '_teClearTrim()')}</div>
-    <div class="te-sec">chapters</div>
-    <textarea class="inp" id="te-paste" spellcheck="false" placeholder="paste timestamps, eg&#10;0:00 1. New Image prod m8i&#10;2:01 2. Roach prod m8i"></textarea>
-    <div class="te-acts">${b('replace chapters from paste', '_tePaste()')}${b('save chapters', '_teSaveCh()', '', 'btn-fill')}</div>
-    <div id="te-list"></div>
-    <div class="te-sec">split into album</div>
-    <div class="te-row"><input class="inp" id="te-alb" value="${esc(song.album || song.title || '')}" placeholder="album title" autocomplete="off"><input class="inp" id="te-art" value="${esc(song.artist || '')}" placeholder="artist" autocomplete="off"></div>
-    <label class="te-bar"><input type="checkbox" id="te-keep"> keep the long song too (with chapters)</label>
-    <div class="te-acts">${b('split (keep file)', "_teSplit('virtual')", 'te-sv')}${b('split into separate files', "_teSplit('burn')", 'te-sb')}</div>
-  </div>`, b('close', '_teClose()'));
-  requestAnimationFrame(() => { _teBind(); _teList(); _teDraw(); });
-  api('GET', `/api/songs/${sid}/peaks`).then(r => {
-    if (!TE || TE.sid !== sid || !r || r.error) return;
-    TE.rate = r.rate;
-    TE.peaks = Uint8Array.from(atob(r.peaks), c => c.charCodeAt(0));
-    _teDraw();
+  document.getElementById('vtitle').textContent = 'edit audio';
+  if (S.se && S.se.sid === sid) { _seMount(); return; }
+  if (!song) { vc.innerHTML = '<div class="empty">song not found</div>'; return; }
+  vc.innerHTML = '<div class="se-page"><div class="se-hint">loading…</div></div>';
+  const gen = window._viewGen;
+  const info = await _seCall('GET', `/api/songs/${sid}/edit`);
+  if (window._viewGen !== gen || S.view !== 'songedit' || S.se) return;
+  if (!info) { vc.innerHTML = '<div class="empty">cant open this song</div>'; return; }
+  _seStart(song, info);
+  _seMount();
+}
+
+function _seStart(song, info) {
+  const pos = _seT();
+  if (S.cur && !S.cur._gone) { try { clearTimeout(_sessionSaveTimer); api('POST', '/api/session', _sessionBody(pos)); } catch (e) {} }
+  const segs = (info.segments || []).map(s => [+s[0], +s[1]]);
+  const se = S.se = {
+    sid: song.id, song, full: +info.full_duration, ff: !!info.ffmpeg, rate: 200, peaks: null,
+    segs, saved: JSON.stringify(segs), mode: 'cut', sel: segs.length === 1 ? 0 : null,
+    chs: (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})), chSaved: '',
+    v0: 0, v1: +info.full_duration, raf: 0, arm: null, wf: null,
+    snap: {queue: S.queue, qi: S.qi, cur: S.cur, af: S._qActiveFrom || 0, pos, playing: S.isPlaying},
+  };
+  se.chSaved = _seChSig();
+  document.body.classList.add('se-on');
+  S.queue = [song]; S.qi = 0; S._qActiveFrom = 0;
+  renderQueueSidebar();
+  _seLoadPeaks();
+  _seCmd(async () => {
+    if (S.se !== se) return;
+    engine.stop(); engine.invalidate(se.sid);
+    S.isPlaying = false;
+    await playSong(se.song, 0, false);
+  });
+}
+
+function _seEnd() {
+  const se = S.se;
+  if (!se) return;
+  S.se = null;
+  cancelAnimationFrame(se.raf);
+  document.body.classList.remove('se-on');
+  const sn = se.snap, lib = new Map(S.library.map(s => [s.id, s]));
+  const fresh = s => (s && !s._qsw && !s._yt && lib.has(s.id)) ? (s._qa ? Object.assign({}, lib.get(s.id), {_qa: true}) : lib.get(s.id)) : s;
+  _seCmd(async () => {
+    engine.stop(); engine.invalidate(se.sid);
+    S.queue = sn.queue.map(fresh); S.qi = sn.qi; S._qActiveFrom = sn.af;
+    S.cur = sn.cur ? fresh(sn.cur) : null;
+    S.isPlaying = false;
+    renderQueueSidebar();
+    if (!S.cur) { updatePlayerUI(null); updatePlayBtn(); updateHighlights(); return; }
+    const d = S.cur.duration || 0;
+    const pos = d ? Math.min(sn.pos, Math.max(0, d - 0.5)) : sn.pos;
+    S.isPlaying = !!sn.playing;
+    await playSong(S.cur, pos, !!sn.playing);
+  });
+}
+
+function _seLoadPeaks() {
+  const se = S.se;
+  api('GET', `/api/songs/${se.sid}/peaks`).then(r => {
+    if (S.se !== se || !r || r.error) return;
+    se.rate = r.rate;
+    se.peaks = Uint8Array.from(atob(r.peaks), c => c.charCodeAt(0));
+    se.wf = null;
   }).catch(() => {});
 }
-function _teClose() {
-  if (TE && TE.audio) TE.audio.pause();
-  closeModal();
+
+// source peaks in cut mode, the applied cut joined together in chapters mode
+function _sePeaks() {
+  const se = S.se;
+  if (!se.peaks || se.mode === 'cut') return se.peaks;
+  const key = se.saved;
+  if (se._outKey === key) return se._outPk;
+  const parts = _seSaved().map(([a, b]) => se.peaks.subarray(Math.floor(a * se.rate), Math.ceil(b * se.rate)));
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  se._outKey = key; se._outPk = out;
+  return out;
 }
-function _teMarks() {
-  return [{k: 'in', o: null, t: TE.inT}, {k: 'out', o: null, t: TE.outT}, ...TE.chs.map(o => ({k: 'ch', o, t: o.t}))];
+
+function _seMount() {
+  const se = S.se, vc = document.getElementById('vc');
+  if (!se || !vc) return;
+  const s = se.song, b = (lab, fn, id, cls, title) => `<button class="btn ${cls || 'btn-out'} mu-ripple"${id ? ` id="${id}"` : ''}${title ? ` title="${title}"` : ''} onclick="${fn}">${lab}</button>`;
+  const cut = se.mode === 'cut';
+  vc.innerHTML = `<div class="se-page" id="se-root">
+    <div class="se-head">
+      <div class="se-cov">${s.cover_path ? `<img src="/cover/${s.id}" alt="">` : '♪'}</div>
+      <div class="se-meta"><div class="se-ttl">${esc(s.title || 'untitled')}</div><div class="se-art">${esc(s.artist || '')}</div></div>
+      <div class="se-tabs"><button class="${cut ? 'on' : ''}" onclick="_seMode('cut')">cut / trim</button><button class="${cut ? '' : 'on'}" onclick="_seMode('chapters')">chapters</button></div>
+    </div>
+    ${se.ff ? '' : '<div class="se-hint">no ffmpeg on this device, cuts and splits cant be applied here</div>'}
+    <div class="se-wave"><canvas id="se-cv"></canvas></div>
+    <div class="se-bar">
+      ${b('<span id="se-pp">▶</span>', 'togglePlay()', '', 'btn-fill', 'play / pause')}
+      <span id="se-time" class="se-time"></span>
+      <span style="flex:1"></span>
+      ${cut ? b('cut at playhead', '_seCutHere()', '', '', 'split the range under the playhead in two') : b('chapter at playhead', '_seAddCh()')}
+      ${b('−', '_seZoom(2)', '', '', 'zoom out')}${b('+', '_seZoom(0.5)', '', '', 'zoom in')}${b('fit', '_seFit()')}
+    </div>
+    <div id="se-panel"></div>
+    <div id="se-foot"></div>
+    <div class="se-acts se-end">${b('done', '_seDone()', 'se-done', 'btn-fill')}</div>
+  </div>`;
+  _seBind();
+  _sePanel();
+  _seFoot();
+  _seLoop();
 }
-function _teGet(k, i) { return k === 'in' ? TE.inT : k === 'out' ? TE.outT : (TE.chs[i] ? TE.chs[i].t : 0); }
-function _tePut(k, o, t) {
-  t = Math.min(TE.dur, Math.max(0, t));
-  if (k === 'in') TE.inT = Math.min(t, TE.outT - 0.05);
-  else if (k === 'out') TE.outT = Math.max(t, TE.inT + 0.05);
-  else if (o) o.t = t;
+
+function _seFoot() {
+  const se = S.se, el = document.getElementById('se-foot');
+  if (!el) return;
+  const b = (lab, fn, id, cls) => `<button class="btn ${cls || 'btn-out'} mu-ripple"${id ? ` id="${id}"` : ''} onclick="${fn}">${lab}</button>`;
+  if (se.mode === 'cut') {
+    el.innerHTML = `<div class="se-card"><div class="se-card-h">apply</div>
+      <div class="se-hint">keep file stores the ranges and plays them joined, nothing is lost. burn rewrites the file${se.segs.length > 1 ? ' (several ranges become flac)' : ''}</div>
+      <div class="se-acts">${b('apply (keep file)', "_seApplyCuts('virtual')", '', 'btn-fill')}${b('burn into file', "_seApplyCuts('burn')", 'se-burn')}${b('reset', '_seReset()')}</div></div>`;
+    return;
+  }
+  const s = se.song;
+  el.innerHTML = `<div class="se-card"><div class="se-card-h">chapters</div>
+      <div id="se-chlist"></div>
+      <textarea class="inp" id="se-paste" spellcheck="false" placeholder="paste timestamps, eg&#10;0:00 1. New Image prod m8i&#10;2:01 2. Roach prod m8i"></textarea>
+      <div class="se-acts">${b('replace chapters from paste', '_sePaste()')}${b('save chapters', '_seSaveCh()', '', 'btn-fill')}</div></div>
+    <div class="se-card"><div class="se-card-h">split into album</div>
+      <div class="se-row"><input class="inp" id="se-alb" value="${esc(s.album || s.title || '')}" placeholder="album title" autocomplete="off"><input class="inp" id="se-art" value="${esc(s.artist || '')}" placeholder="artist" autocomplete="off"></div>
+      <label class="se-hint se-chk"><input type="checkbox" id="se-keep"> keep the long song too (with chapters)</label>
+      <div class="se-acts">${b('split (keep file)', "_seSplit('virtual')", 'se-sv')}${b('split into separate files', "_seSplit('burn')", 'se-sb')}</div></div>`;
+  _seChList();
 }
-function _teView(a, b) {
-  const span = Math.min(TE.dur, Math.max(0.05, b - a));
-  a = Math.max(0, Math.min(TE.dur - span, a));
-  TE.v0 = a; TE.v1 = a + span;
+
+function _seChList() {
+  const se = S.se, el = document.getElementById('se-chlist');
+  if (!el) return;
+  el.innerHTML = se.chs.length ? se.chs.map((c, i) => `<div class="se-chrow${se.sel === c ? ' on' : ''}" onclick="_seSelCh(${i})"><span class="se-chn">${i + 1}</span><span class="se-cht">${_seFmt(c.t)}</span><span class="se-chname">${esc(c.title || 'untitled')}</span>${c.prod ? `<span class="se-prod">prod ${esc(c.prod)}</span>` : ''}</div>`).join('')
+    : '<div class="se-hint">no chapters yet, paste timestamps or add one at the playhead</div>';
 }
-function _teZoom(f) {
-  const s = TE.sel, c = s ? (s.k === 'ch' ? s.o.t : _teGet(s.k)) : TE.head;
-  const span = (TE.v1 - TE.v0) * f;
-  _teView(c - span / 2, c + span / 2);
-  _teDraw();
+
+// the card under the waveform, for whatever is selected
+function _sePanel() {
+  const se = S.se, el = document.getElementById('se-panel');
+  if (!el) return;
+  const nb = (k, d) => `<button class="lye-mini" title="${d}s" onclick="_seNudge('${k}',${d})">${d.replace('0.', '.')}</button>`;
+  const field = (k, lab, t, extra) => `<div class="se-field"><span class="se-lab">${lab}</span>${nb(k, '-0.1')}${nb(k, '-0.01')}<input class="inp se-tin" id="se-f-${k}" value="${_seFmt(t)}" onchange="_seSetField('${k}',this.value)" onkeydown="if(event.key==='Enter')this.blur()">${nb(k, '+0.01')}${nb(k, '+0.1')}<button class="lye-mini se-wide" title="move to the playhead" onclick="_seToHead('${k}')">⤓ here</button>${extra}</div>`;
+  if (se.mode === 'cut') {
+    const i = se.sel, g = i != null ? se.segs[i] : null;
+    if (!g) { el.innerHTML = '<div class="se-hint se-pad">tap a range on the waveform to adjust it, drag its edges to trim</div>'; return; }
+    el.innerHTML = `<div class="se-card"><div class="se-card-h">range ${i + 1} of ${se.segs.length} · <span id="se-len">${_seFmt(g[1] - g[0])}</span></div>
+      ${field('a', 'start', g[0], `<button class="lye-mini se-wide" title="play from the start" onclick="_sePlayAt(S.se.segs[S.se.sel][0])">▶</button>`)}
+      ${field('b', 'end', g[1], `<button class="lye-mini se-wide" title="play the last 3 seconds" onclick="_sePlayAt(Math.max(0,S.se.segs[S.se.sel][1]-3))">▶ end</button>`)}
+      <div class="se-acts"><button class="btn btn-out mu-ripple" onclick="_seCutHere()">cut at playhead</button>${se.segs.length > 1 ? '<button class="btn btn-out mu-ripple" onclick="_seDelSeg()">remove range</button>' : ''}</div></div>`;
+    return;
+  }
+  const c = se.sel, i = c ? se.chs.indexOf(c) : -1;
+  if (i < 0) { el.innerHTML = '<div class="se-hint se-pad">tap a chapter on the waveform or in the list, drag its left edge to move it</div>'; return; }
+  const end = i + 1 < se.chs.length ? se.chs[i + 1].t : _seAxis();
+  el.innerHTML = `<div class="se-card"><div class="se-card-h">chapter ${i + 1} of ${se.chs.length} · <span id="se-len">${_seFmt(end - c.t)}</span></div>
+    ${field('c', 'start', c.t, `<button class="lye-mini se-wide" title="play from here" onclick="_sePlayAt(S.se.sel.t)">▶</button>`)}
+    <div class="se-field"><span class="se-lab">title</span><input class="inp se-ttlin" value="${esc(c.title)}" placeholder="title" oninput="S.se.sel.title=this.value;_seChList()">${c.prod ? `<span class="se-prod">prod ${esc(c.prod)}</span>` : ''}</div>
+    <div class="se-acts"><button class="btn btn-out mu-ripple" onclick="_seDelCh()">remove chapter</button></div></div>`;
 }
-function _teDraw() {
-  const c = document.getElementById('te-cv');
-  if (!c || !TE) return;
+
+function _seSyncFields() {
+  const se = S.se, set = (id, t) => { const el = document.getElementById(id); if (el && el !== document.activeElement) el.value = _seFmt(t); };
+  const len = document.getElementById('se-len');
+  if (se.mode === 'cut') {
+    const g = se.sel != null && se.segs[se.sel];
+    if (!g) return;
+    set('se-f-a', g[0]); set('se-f-b', g[1]);
+    if (len) len.textContent = _seFmt(g[1] - g[0]);
+  } else if (se.sel) {
+    set('se-f-c', se.sel.t);
+    const i = se.chs.indexOf(se.sel), end = i + 1 < se.chs.length ? se.chs[i + 1].t : _seAxis();
+    if (len) len.textContent = _seFmt(end - se.sel.t);
+  }
+}
+
+// ── edits ──
+function _seSetEdge(i, side, t) {
+  const se = S.se, g = se.segs[i];
+  if (!g) return;
+  const lo = side === 'a' ? (i > 0 ? se.segs[i - 1][1] : 0) : g[0] + 0.05;
+  const hi = side === 'a' ? g[1] - 0.05 : (i + 1 < se.segs.length ? se.segs[i + 1][0] : se.full);
+  g[side === 'a' ? 0 : 1] = Math.min(hi, Math.max(lo, t));
+}
+function _seSetCh(c, t) {
+  const se = S.se, i = se.chs.indexOf(c);
+  const lo = i > 0 ? se.chs[i - 1].t + 0.05 : 0, hi = i + 1 < se.chs.length ? se.chs[i + 1].t - 0.05 : _seAxis() - 0.05;
+  c.t = Math.min(hi, Math.max(lo, t));
+}
+function _seEdit(k, t) {
+  const se = S.se;
+  if (k === 'c') { if (se.sel) _seSetCh(se.sel, t); }
+  else if (se.sel != null) _seSetEdge(se.sel, k, t);
+  _seSyncFields(); _seChList(); se.dirty = true;
+}
+function _seCurField(k) { const se = S.se; return k === 'c' ? (se.sel ? se.sel.t : 0) : (se.sel != null ? se.segs[se.sel][k === 'a' ? 0 : 1] : 0); }
+function _seNudge(k, d) { _seEdit(k, _seCurField(k) + d); if (S.isPlaying) _sePlayAt(k === 'b' ? Math.max(0, _seCurField(k) - 3) : _seCurField(k)); }
+function _seSetField(k, v) { const t = _seParse(v); if (t != null) _seEdit(k, t); else _seSyncFields(); }
+function _seToHead(k) { _seEdit(k, _seT()); }
+function _seCutHere() {
+  const se = S.se, t = _seT();
+  const i = se.segs.findIndex(([a, b]) => t > a + 0.05 && t < b - 0.05);
+  if (i < 0) { _showSyncToast('put the playhead inside a range, away from its edges'); return; }
+  const [a, b] = se.segs[i];
+  se.segs.splice(i, 1, [a, t], [t, b]);
+  se.sel = i + 1; se.dirty = true;
+  _sePanel(); _seFoot();
+}
+function _seDelSeg() {
+  const se = S.se;
+  if (se.sel == null || se.segs.length < 2) return;
+  se.segs.splice(se.sel, 1);
+  se.sel = null; se.dirty = true;
+  _sePanel(); _seFoot();
+}
+function _seReset() {
+  const se = S.se;
+  se.segs = [[0, se.full]]; se.sel = 0; se.dirty = true;
+  _sePanel(); _seFoot();
+}
+function _seSelCh(i) {
+  const se = S.se;
+  se.sel = se.chs[i] || null;
+  if (se.sel && (se.sel.t < se.v0 || se.sel.t > se.v1)) { const w = se.v1 - se.v0; _seView(se.sel.t - w * 0.1, se.sel.t + w * 0.9); }
+  _sePanel(); _seChList(); se.dirty = true;
+}
+function _seAddCh() {
+  const se = S.se, t = _seT();
+  if (se.chs.some(c => Math.abs(c.t - t) < 0.05)) return;
+  const c = {t, title: '', prod: ''};
+  se.chs.push(c); se.chs.sort((a, b) => a.t - b.t);
+  se.sel = c; se.dirty = true;
+  _sePanel(); _seChList();
+}
+function _seDelCh() {
+  const se = S.se, i = se.chs.indexOf(se.sel);
+  if (i < 0) return;
+  se.chs.splice(i, 1); se.sel = null; se.dirty = true;
+  _sePanel(); _seChList();
+}
+function _sePaste() {
+  const se = S.se, el = document.getElementById('se-paste');
+  const chs = _seParsePaste(el ? el.value : '').filter(c => c.t < _seAxis());
+  if (!chs.length) { _showSyncToast('no timestamps found'); return; }
+  se.chs = chs; se.sel = null; se.dirty = true;
+  _sePanel(); _seChList();
+}
+
+// ── playback ──
+function _seSeek(t) {
+  const dur = engine.duration || (engine._pausedBuf ? engine._pausedBuf.duration : 0) || 0;
+  if (!dur) return;
+  t = Math.max(0, Math.min(dur - 0.02, t));
+  if (engine._pausedBuf) engine._pausedAt = t;
+  else engine.seek(t, getNextId);
+  syncMediaAudio(S.cur, !S.isPlaying, t);
+  updateProg(t, dur);
+  S.se && (S.se.dirty = true);
+}
+function _sePlayAt(t) {
+  _seSeek(t);
+  if (!S.isPlaying) togglePlay();
+}
+function _seReload(pos, play) {
+  const se = S.se;
+  engine.invalidate(se.sid);
+  return _seCmd(async () => {
+    if (S.se !== se) return;
+    S.isPlaying = !!play;
+    await playSong(se.song, Math.max(0, pos || 0), !!play);
+  });
+}
+async function _seRefresh(ids) {
+  // after a save: new audio version, fresh library objects for the session song
+  const se = S.se;
+  for (const id of ids) { _audioVer[id] = Date.now(); engine.invalidate(id); }
+  await loadData();
+  if (S.se !== se) return;
+  const f = S.library.find(s => s.id === se.sid);
+  if (f) { se.song = f; S.queue = [f]; S.qi = 0; if (S.cur && S.cur.id === f.id) S.cur = f; }
+}
+
+// ── saving ──
+function _seArm(id, label) {
+  const se = S.se, b = document.getElementById(id);
+  if (!b) return true;
+  if (se.arm === id) { se.arm = null; b.textContent = b.dataset.l; return true; }
+  if (se.arm) { const o = document.getElementById(se.arm); if (o) o.textContent = o.dataset.l; }
+  se.arm = id; b.dataset.l = b.textContent; b.textContent = label;
+  setTimeout(() => { if (S.se === se && se.arm === id) { se.arm = null; b.textContent = b.dataset.l; } }, 4000);
+  return false;
+}
+async function _seFlushChapters() {
+  const se = S.se;
+  if (!_seChDirty()) return true;
+  const r = await _seCall('PUT', `/api/songs/${se.sid}/chapters`, {chapters: se.chs.map(c => ({t: c.t, title: c.title}))});
+  if (!r) return false;
+  se.chSaved = _seChSig();
+  return true;
+}
+async function _seApplyCuts(mode, quiet) {
+  const se = S.se;
+  if (mode === 'burn' && !_seArm('se-burn', 'click again, cant undo')) return false;
+  if (!await _seFlushChapters()) return false;
+  const was = S.isPlaying, src = se.mode === 'cut' ? _seT() : _seOut2Src(_seT());
+  const r = await _seCall('POST', `/api/songs/${se.sid}/cuts`, {segments: se.segs, mode});
+  if (!r || S.se !== se) return false;
+  const prods = new Map(se.chs.map(c => [c.title, c.prod]));
+  se.chs = (r.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: prods.get(c.title || '') || ''}));
+  se.chSaved = _seChSig();
+  if (mode === 'burn') { se.full = +r.full_duration; se.peaks = null; se.v0 = 0; se.v1 = se.full; }
+  se.segs = r.segments.map(s => [+s[0], +s[1]]);
+  se.saved = JSON.stringify(se.segs);
+  if (se.sel != null && se.sel >= se.segs.length) se.sel = null;
+  se.wf = null; se.dirty = true;
+  await _seRefresh([se.sid]);
+  if (S.se !== se) return false;
+  if (mode === 'burn') _seLoadPeaks();
+  if (!quiet) {
+    _showSyncToast(mode === 'burn' ? 'file rewritten' : 'cuts applied');
+    await _seReload(mode === 'burn' ? 0 : src, was);
+    _seMount();
+  }
+  return true;
+}
+async function _seSaveCh() {
+  if (await _seFlushChapters()) _showSyncToast(S.se.chs.length ? 'chapters saved' : 'chapters cleared');
+}
+async function _seSplit(mode) {
+  const se = S.se, chs = se.chs.filter(c => c.t < _seAxis() - 0.05);
+  if (chs.length < 2) { _showSyncToast('need at least 2 chapters'); return; }
+  if (!_seArm(mode === 'burn' ? 'se-sb' : 'se-sv', `click again to split into ${chs.length}`)) return;
+  const r = await _seCall('POST', `/api/songs/${se.sid}/split-chapters`, {
+    mode,
+    chapters: chs.map(c => ({t: c.t, title: c.title})),
+    album_title: (document.getElementById('se-alb') || {}).value || '',
+    artist: (document.getElementById('se-art') || {}).value || '',
+    keep_original: !!(document.getElementById('se-keep') || {}).checked,
+  });
+  if (!r || S.se !== se) return;
+  se.chSaved = _seChSig(); se.segs = _seSaved();
+  await _seRefresh([se.sid, ...(r.song_ids || [])]);
+  _showSyncToast(`split into ${(r.song_ids || []).length} songs`);
+  NAV.back();
+}
+function _seDone() {
+  const se = S.se;
+  if (se && (_seSegsDirty() || _seChDirty()) && !_seArm('se-done', 'unsaved, click again to drop')) return;
+  NAV.back();
+}
+async function _seMode(m) {
+  const se = S.se;
+  if (!se || se.mode === m) return;
+  const was = S.isPlaying, src = se.mode === 'cut' ? _seT() : _seOut2Src(_seT());
+  if (m === 'chapters' && _seSegsDirty()) {
+    if (!await _seApplyCuts('virtual', true)) return;
+    _showSyncToast('cuts applied');
+  }
+  if (S.se !== se) return;
+  se.mode = m; se.sel = null; se.wf = null;
+  se.v0 = 0; se.v1 = _seAxis();
+  await _seReload(m === 'cut' ? src : _seSrc2Out(src), was);
+  _seMount();
+}
+
+// ── waveform ──
+function _seView(a, b) {
+  const se = S.se, ax = _seAxis(), span = Math.min(ax, Math.max(0.05, b - a));
+  a = Math.max(0, Math.min(ax - span, a));
+  se.v0 = a; se.v1 = a + span; se.dirty = true;
+}
+function _seZoom(f) {
+  const se = S.se, w = (se.v1 - se.v0) * f;
+  let c = _seT();
+  if (c < se.v0 || c > se.v1) c = (se.v0 + se.v1) / 2;
+  _seView(c - w / 2, c + w / 2);
+}
+function _seFit() { _seView(0, _seAxis()); }
+
+function _seBoxes() {
+  // what is drawn and draggable: kept ranges in cut mode, chapter spans in chapters mode
+  const se = S.se;
+  if (se.mode === 'cut') return se.segs.map((g, i) => ({a: g[0], b: g[1], on: se.sel === i, key: i}));
+  const ax = _seAxis();
+  return se.chs.map((c, i) => ({a: c.t, b: i + 1 < se.chs.length ? se.chs[i + 1].t : ax, on: se.sel === c, key: c}));
+}
+
+function _seWave(c, w, h) {
+  // waveform layer, redrawn only when the view or the data changes
+  const se = S.se, pk = _sePeaks(), sig = [se.mode, se.v0, se.v1, w, h, !!pk, se.saved].join('|');
+  if (se.wf && se.wf.sig === sig) return se.wf.cv;
+  const dpr = window.devicePixelRatio || 1;
+  const cv = (se.wf && se.wf.cv) || document.createElement('canvas');
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const cs = getComputedStyle(document.documentElement);
+  g.fillStyle = cs.getPropertyValue('--color-on-surface-variant').trim() || '#999';
+  if (pk) {
+    const span = se.v1 - se.v0, r = se.rate;
+    for (let px = 0; px < w; px++) {
+      const a = Math.floor((se.v0 + px / w * span) * r), e = Math.max(a + 1, Math.floor((se.v0 + (px + 1) / w * span) * r));
+      let m = 0;
+      for (let i = a; i < e && i < pk.length; i++) if (pk[i] > m) m = pk[i];
+      const hh = Math.max(0.5, Math.sqrt(m / 255) * (h / 2 - 10));
+      g.fillRect(px, h / 2 - hh, 1, hh * 2);
+    }
+  } else {
+    g.font = '12px sans-serif';
+    g.fillText('loading waveform…', 12, h / 2);
+  }
+  se.wf = {sig, cv};
+  return cv;
+}
+
+function _seDraw() {
+  const se = S.se, c = document.getElementById('se-cv');
+  if (!se || !c) return;
   const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
   if (!w || !h) return;
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
   const g = c.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, c.width, c.height);
+  g.drawImage(_seWave(c, w, h), 0, 0);
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.clearRect(0, 0, w, h);
   const cs = getComputedStyle(document.documentElement), col = (n, d) => cs.getPropertyValue(n).trim() || d;
-  const span = TE.v1 - TE.v0, x = t => (t - TE.v0) / span * w;
-  if (TE.peaks) {
-    g.fillStyle = col('--color-on-surface-variant', '#999');
-    const pk = TE.peaks, r = TE.rate;
-    for (let px = 0; px < w; px++) {
-      const a = Math.floor((TE.v0 + px / w * span) * r), e = Math.max(a + 1, Math.floor((TE.v0 + (px + 1) / w * span) * r));
-      let m = 0;
-      for (let i = a; i < e && i < pk.length; i++) if (pk[i] > m) m = pk[i];
-      const hh = Math.max(0.5, Math.sqrt(m / 255) * (h / 2 - 6));
-      g.fillRect(px, h / 2 - hh, 1, hh * 2);
+  const prim = col('--color-primary', '#8af'), span = se.v1 - se.v0, X = t => (t - se.v0) / span * w;
+  const boxes = _seBoxes();
+  if (se.mode === 'cut') {
+    // removed parts darkened
+    g.fillStyle = 'rgba(0,0,0,.5)';
+    let last = 0;
+    for (const bx of [...boxes, {a: se.full, b: se.full}]) {
+      if (bx.a > last) { const x0 = Math.max(0, X(last)), x1 = Math.min(w, X(bx.a)); if (x1 > x0) g.fillRect(x0, 0, x1 - x0, h); }
+      last = bx.b;
     }
   } else {
-    g.fillStyle = col('--color-on-surface-variant', '#999');
-    g.font = '12px sans-serif';
-    g.fillText('loading waveform…', 10, h / 2);
+    // where the applied cut joins parts
+    g.strokeStyle = col('--color-outline', '#777'); g.setLineDash([3, 4]); g.lineWidth = 1;
+    let acc = 0;
+    for (const [a, b] of _seSaved().slice(0, -1)) { acc += b - a; const x = Math.round(X(acc)) + 0.5; if (x > 0 && x < w) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); } }
+    g.setLineDash([]);
   }
-  g.fillStyle = 'rgba(0,0,0,.45)';
-  if (TE.inT > TE.v0) g.fillRect(0, 0, Math.min(w, x(TE.inT)), h);
-  if (TE.outT < TE.v1) { const xo = Math.max(0, x(TE.outT)); g.fillRect(xo, 0, w - xo, h); }
-  const prim = col('--color-primary', '#8af'), ter = col('--color-tertiary', '#fa8');
-  for (const m of _teMarks()) {
-    if (m.t < TE.v0 || m.t > TE.v1) continue;
-    const s = TE.sel && TE.sel.k === m.k && (m.k !== 'ch' || TE.sel.o === m.o);
-    const xx = Math.round(x(m.t)) + 0.5;
-    g.strokeStyle = m.k === 'ch' ? ter : prim;
-    g.lineWidth = s ? 3 : 1.5;
-    g.beginPath(); g.moveTo(xx, 0); g.lineTo(xx, h); g.stroke();
-    g.fillStyle = g.strokeStyle;
-    g.font = '11px sans-serif';
-    g.fillText(m.k === 'ch' ? String(TE.chs.indexOf(m.o) + 1) : m.k, xx + 3, m.k === 'out' ? h - 4 : 12);
-  }
-  if (TE.head >= TE.v0 && TE.head <= TE.v1) {
-    g.strokeStyle = col('--color-on-surface', '#fff');
-    g.lineWidth = 1;
-    const xh = Math.round(x(TE.head)) + 0.5;
+  const rr = (x, y, ww, hh, r) => { g.beginPath(); if (g.roundRect) g.roundRect(x, y, ww, hh, r); else g.rect(x, y, ww, hh); };
+  boxes.forEach((bx, n) => {
+    const x0 = X(bx.a), x1 = X(bx.b);
+    if (x1 < -20 || x0 > w + 20) return;
+    const pad = se.mode === 'cut' ? 4 : 6 + (n % 2) * 4;
+    g.globalAlpha = bx.on ? 0.22 : 0.1;
+    g.fillStyle = prim;
+    rr(x0 + 1, pad, Math.max(2, x1 - x0 - 2), h - pad * 2, 10); g.fill();
+    g.globalAlpha = 1;
+    g.strokeStyle = prim; g.lineWidth = bx.on ? 2 : 1;
+    rr(x0 + 1, pad, Math.max(2, x1 - x0 - 2), h - pad * 2, 10); g.stroke();
+    if (bx.on) {
+      // grab handles, only the start of a chapter is its own (its end is the next chapter)
+      g.fillStyle = prim;
+      const hy = h / 2 - 14;
+      rr(x0 - 2, hy, 6, 28, 3); g.fill();
+      if (se.mode === 'cut') { rr(x1 - 4, hy, 6, 28, 3); g.fill(); }
+    }
+    if (se.mode === 'chapters' && x1 - x0 > 18) {
+      g.fillStyle = col('--color-on-surface', '#fff'); g.font = '11px sans-serif';
+      const t = String(n + 1) + (bx.key.title ? ' · ' + bx.key.title : '');
+      g.save(); g.beginPath(); g.rect(x0 + 6, 0, x1 - x0 - 12, h); g.clip(); g.fillText(t, x0 + 8, pad + 14); g.restore();
+    }
+  });
+  const ph = _seT();
+  if (ph >= se.v0 && ph <= se.v1) {
+    const xh = Math.round(X(ph)) + 0.5;
+    g.strokeStyle = col('--color-on-surface', '#fff'); g.lineWidth = 1.5;
     g.beginPath(); g.moveTo(xh, 0); g.lineTo(xh, h); g.stroke();
+    g.fillStyle = g.strokeStyle; g.beginPath(); g.arc(xh, 3, 3, 0, Math.PI * 2); g.fill();
   }
-  const rg = document.getElementById('te-range');
-  if (rg) rg.textContent = `${_teFmt(TE.v0)} – ${_teFmt(TE.v1)}  ·  playhead ${_teFmt(TE.head)}`;
+  const tm = document.getElementById('se-time');
+  if (tm) tm.textContent = `${_seFmt(ph)} / ${_seFmt(se.mode === 'cut' ? se.full : _seAxis())}`;
+  const pp = document.getElementById('se-pp');
+  if (pp) pp.textContent = S.isPlaying ? '⏸' : '▶';
 }
-function _teBind() {
-  const c = document.getElementById('te-cv');
+
+function _seLoop() {
+  const se = S.se;
+  cancelAnimationFrame(se.raf);
+  let lastT = -1, lastPlay = null;
+  const f = () => {
+    if (S.se !== se) return;
+    const c = document.getElementById('se-cv');
+    if (!c || S.view !== 'songedit') return;
+    const t = _seT();
+    if (S.isPlaying && !se.drag && (t > se.v1 || t < se.v0)) { const w = se.v1 - se.v0; _seView(t - w * 0.05, t + w * 0.95); }
+    if (t !== lastT || S.isPlaying !== lastPlay || se.dirty || (se.peaks && !se.wf)) { lastT = t; lastPlay = S.isPlaying; se.dirty = false; _seDraw(); }
+    se.raf = requestAnimationFrame(f);
+  };
+  se.raf = requestAnimationFrame(f);
+}
+
+function _seBind() {
+  const c = document.getElementById('se-cv');
   if (!c) return;
-  const tAt = e => { const r = c.getBoundingClientRect(); return TE.v0 + (e.clientX - r.left) / r.width * (TE.v1 - TE.v0); };
+  const tAt = e => { const se = S.se, r = c.getBoundingClientRect(); return se.v0 + (e.clientX - r.left) / r.width * (se.v1 - se.v0); };
   c.addEventListener('pointerdown', e => {
-    if (!TE) return;
+    const se = S.se;
+    if (!se) return;
     c.setPointerCapture(e.pointerId);
-    const r = c.getBoundingClientRect(), px = e.clientX - r.left, span = TE.v1 - TE.v0;
-    let hit = null, best = 8;
-    for (const m of _teMarks()) { const d = Math.abs((m.t - TE.v0) / span * r.width - px); if (d < best) { best = d; hit = m; } }
-    const st = {x: e.clientX, v0: TE.v0, v1: TE.v1, moved: false};
-    if (hit) { TE.sel = {k: hit.k, o: hit.o}; _teHl(); }
+    const r = c.getBoundingClientRect(), px = e.clientX - r.left, span = se.v1 - se.v0, X = t => (t - se.v0) / span * r.width;
+    // an edge of the selected box first, then any box edge, else pan / tap
+    let hit = null, best = 10;
+    const boxes = _seBoxes();
+    const order = [...boxes.filter(b => b.on), ...boxes.filter(b => !b.on)];
+    for (const bx of order) {
+      for (const side of (se.mode === 'cut' ? ['a', 'b'] : ['a'])) {
+        const d = Math.abs(X(side === 'a' ? bx.a : bx.b) - px);
+        if (d < best - (bx.on ? 0 : 0.01)) { best = d; hit = {bx, side}; }
+      }
+      if (hit && hit.bx.on) break;
+    }
+    const st = {x: e.clientX, v0: se.v0, v1: se.v1, moved: false};
+    if (hit) {
+      se.sel = hit.bx.key;
+      _sePanel(); if (se.mode === 'chapters') _seChList();
+    }
+    se.drag = true;
     const mv = ev => {
       if (Math.abs(ev.clientX - st.x) > 3) st.moved = true;
       if (!st.moved) return;
-      if (hit) { _tePut(hit.k, hit.o, tAt(ev)); _teSync(); }
-      else { const dt = (ev.clientX - st.x) / r.width * (st.v1 - st.v0); _teView(st.v0 - dt, st.v1 - dt); }
-      _teDraw();
+      if (hit) {
+        if (se.mode === 'cut') _seSetEdge(hit.bx.key, hit.side, tAt(ev));
+        else _seSetCh(hit.bx.key, tAt(ev));
+        _seSyncFields();
+      } else {
+        const dt = (ev.clientX - st.x) / r.width * (st.v1 - st.v0);
+        _seView(st.v0 - dt, st.v1 - dt);
+      }
+      se.dirty = true;
     };
     const up = ev => {
       c.removeEventListener('pointermove', mv); c.removeEventListener('pointerup', up); c.removeEventListener('pointercancel', up);
+      se.drag = false;
       if (!st.moved && !hit) {
-        TE.head = Math.max(0, Math.min(TE.dur, tAt(ev)));
-        if (TE.audio && !TE.audio.paused) TE.audio.currentTime = TE.head;
+        const t = tAt(ev);
+        const k = _seBoxes().find(b => t >= b.a && t < b.b);
+        if (k && k.key !== se.sel) { se.sel = k.key; _sePanel(); if (se.mode === 'chapters') _seChList(); }
+        _seSeek(t);
       }
-      if (hit && hit.k === 'ch' && st.moved) { TE.chs.sort((a, b) => a.t - b.t); _teList(); }
-      _teDraw();
+      if (st.moved && hit && se.mode === 'chapters') _seChList();
+      se.dirty = true;
     };
     c.addEventListener('pointermove', mv); c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
   });
   c.addEventListener('wheel', e => {
-    if (!TE) return;
+    const se = S.se;
+    if (!se) return;
     e.preventDefault();
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      const d = (e.deltaX || e.deltaY) / c.clientWidth * (TE.v1 - TE.v0);
-      _teView(TE.v0 + d, TE.v1 + d);
+      const d = (e.deltaX || e.deltaY) / c.clientWidth * (se.v1 - se.v0);
+      _seView(se.v0 + d, se.v1 + d);
     } else {
       const t = tAt(e), f = Math.exp(e.deltaY * 0.0015);
-      _teView(t - (t - TE.v0) * f, t + (TE.v1 - t) * f);
+      _seView(t - (t - se.v0) * f, t + (se.v1 - t) * f);
     }
-    _teDraw();
   }, {passive: false});
-  if (!window._teResizeBound) { window._teResizeBound = true; window.addEventListener('resize', () => _teDraw()); }
 }
-function _teRow(k, i, lab, t, extra) {
-  const nb = d => `<button class="lye-mini" title="${d}s" onclick="event.stopPropagation();_teNudge('${k}',${i},${d})">${d.replace('0.', '.')}</button>`;
-  return `<div class="te-row" data-k="${k}" data-i="${i}" onclick="_teSelIx('${k}',${i})"><span class="te-lab">${lab}</span>${nb('-0.1')}${nb('-0.01')}<input class="inp te-time" id="te-t-${k === 'ch' ? i : k}" value="${_teFmt(t)}" onfocus="_teSelIx('${k}',${i})" onchange="_teSetT('${k}',${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">${nb('+0.01')}${nb('+0.1')}<button class="lye-mini" title="play from here" onclick="event.stopPropagation();_tePlayAt(_teGet('${k}',${i}))">▶</button>${extra || ''}</div>`;
-}
-function _teList() {
-  if (!TE) return;
-  const tr = document.getElementById('te-trim'), li = document.getElementById('te-list');
-  if (tr) tr.innerHTML = _teRow('in', 0, 'in', TE.inT) + _teRow('out', 0, 'out', TE.outT);
-  if (li) li.innerHTML = TE.chs.length ? TE.chs.map((c, i) => _teRow('ch', i, String(i + 1), c.t,
-    `<input class="inp te-ttl" value="${esc(c.title)}" placeholder="title" oninput="TE.chs[${i}].title=this.value" onclick="event.stopPropagation()">${c.prod ? `<span class="te-prod" title="prod ${esc(c.prod)}">prod ${esc(c.prod)}</span>` : ''}<button class="lye-mini" title="remove" onclick="event.stopPropagation();TE.chs.splice(${i},1);_teList();_teDraw()">×</button>`)).join('')
-    : `<div class="te-bar">no chapters yet, paste timestamps or add one at the playhead</div>`;
-  _teHl();
-}
-function _teHl() {
-  document.querySelectorAll('#te-root .te-row[data-k]').forEach(r => {
-    const k = r.dataset.k;
-    const on = TE.sel && TE.sel.k === k && (k !== 'ch' || TE.chs[+r.dataset.i] === TE.sel.o);
-    r.classList.toggle('on', !!on);
-  });
-}
-function _teSync() {
-  const set = (id, t) => { const el = document.getElementById(id); if (el && el !== document.activeElement) el.value = _teFmt(t); };
-  set('te-t-in', TE.inT); set('te-t-out', TE.outT);
-  TE.chs.forEach((c, i) => set('te-t-' + i, c.t));
-}
-function _teSelIx(k, i) {
-  TE.sel = {k, o: k === 'ch' ? TE.chs[i] : null};
-  const t = _teGet(k, i);
-  if (t < TE.v0 || t > TE.v1) { const span = TE.v1 - TE.v0; _teView(t - span / 2, t + span / 2); }
-  _teHl(); _teDraw();
-}
-function _teNudge(k, i, d) {
-  _tePut(k, k === 'ch' ? TE.chs[i] : null, _teGet(k, i) + d);
-  _teSync(); _teDraw();
-  if (TE.audio && !TE.audio.paused) _tePlayAt(_teGet(k, i));
-}
-function _teSetT(k, i, v) {
-  const t = _teParse(v);
-  if (t != null) _tePut(k, k === 'ch' ? TE.chs[i] : null, t);
-  if (k === 'ch' && t != null) { TE.chs.sort((a, b) => a.t - b.t); _teList(); } else _teSync();
-  _teDraw();
-}
-function _teAddCh() {
-  const o = {t: TE.head, title: '', prod: ''};
-  TE.chs.push(o); TE.chs.sort((a, b) => a.t - b.t);
-  TE.sel = {k: 'ch', o};
-  _teList(); _teDraw();
-}
-function _teSelToHead() {
-  if (!TE.sel) { _showSyncToast('select a marker first'); return; }
-  _tePut(TE.sel.k, TE.sel.o, TE.head);
-  if (TE.sel.k === 'ch') { TE.chs.sort((a, b) => a.t - b.t); _teList(); } else _teSync();
-  _teDraw();
-}
-function _tePaste() {
-  const el = document.getElementById('te-paste');
-  const chs = _teParsePaste(el ? el.value : '').filter(c => c.t < TE.dur);
-  if (!chs.length) { _showSyncToast('no timestamps found'); return; }
-  TE.chs = chs; TE.sel = null;
-  _teList(); _teDraw();
-}
-async function _tePlayAt(t) {
-  if (!TE) return;
-  if (!TE.audio) { TE.audio = new Audio('/audio-src/' + TE.sid); TE.audio.preload = 'auto'; }
-  if (S.isPlaying) { try { await togglePlay(); } catch (e) {} }
-  TE.head = Math.max(0, Math.min(TE.dur, t));
-  TE.audio.currentTime = TE.head;
-  try { await TE.audio.play(); } catch (e) { return; }
-  _teLoop(); _teBtn();
-}
-function _teToggle() {
-  if (TE.audio && !TE.audio.paused) { TE.audio.pause(); _teBtn(); }
-  else _tePlayAt(TE.head);
-}
-function _teBtn() {
-  const b = document.getElementById('te-play');
-  if (b) b.textContent = TE && TE.audio && !TE.audio.paused ? '⏸' : '▶';
-}
-function _teLoop() {
-  cancelAnimationFrame(TE.raf);
-  const f = () => {
-    if (!TE || !TE.audio) return;
-    if (!document.getElementById('te-root')) { TE.audio.pause(); return; }
-    TE.head = TE.audio.currentTime;
-    const span = TE.v1 - TE.v0;
-    if (!TE.audio.paused && (TE.head > TE.v1 || TE.head < TE.v0)) _teView(TE.head - span * 0.1, TE.head + span * 0.9);
-    _teDraw();
-    if (!TE.audio.paused) TE.raf = requestAnimationFrame(f); else _teBtn();
-  };
-  TE.raf = requestAnimationFrame(f);
-}
-function _teArm(id, label) {
-  const b = document.getElementById(id);
-  if (!b) return true;
-  if (TE.arm === id) { TE.arm = null; b.textContent = b.dataset.l; return true; }
-  if (TE.arm) { const o = document.getElementById(TE.arm); if (o) o.textContent = o.dataset.l; }
-  TE.arm = id; b.dataset.l = b.textContent; b.textContent = label;
-  setTimeout(() => { if (TE && TE.arm === id) { TE.arm = null; b.textContent = b.dataset.l; } }, 4000);
-  return false;
-}
-async function _teTrim(mode) {
-  if (mode === 'burn' && !_teArm('te-burn', 'click again, cant undo')) return;
-  const sid = TE.sid;
-  const r = await _teCall('POST', `/api/songs/${sid}/trim`, {start: TE.inT, end: TE.outT >= TE.dur - 0.005 ? null : TE.outT, mode});
-  if (!r) return;
-  delete engine._cache[sid];
-  _showSyncToast(mode === 'burn' ? 'file trimmed' : 'trim saved');
-  await loadData();
-  if (mode === 'burn') _teClose();
-}
-async function _teClearTrim() {
-  TE.inT = 0; TE.outT = TE.dur;
-  _teSync(); _teDraw();
-  const r = await _teCall('POST', `/api/songs/${TE.sid}/trim`, {start: 0, end: null, mode: 'virtual'});
-  if (!r) return;
-  delete engine._cache[TE.sid];
-  _showSyncToast('trim removed');
-  await loadData();
-}
-async function _teSaveCh() {
-  const r = await _teCall('PUT', `/api/songs/${TE.sid}/chapters`, {chapters: TE.chs.map(c => ({t: c.t, title: c.title}))});
-  if (r) _showSyncToast(TE.chs.length ? 'chapters saved' : 'chapters cleared');
-}
-async function _teSplit(mode) {
-  const chs = TE.chs.filter(c => c.t >= TE.inT - 0.0005 && c.t < TE.outT);
-  if (chs.length < 2) { _showSyncToast('need at least 2 chapters inside the trim range'); return; }
-  if (!_teArm(mode === 'burn' ? 'te-sb' : 'te-sv', `click again to split into ${chs.length}`)) return;
-  const sid = TE.sid;
-  const r = await _teCall('POST', `/api/songs/${sid}/split-chapters`, {
-    mode,
-    chapters: chs.map((c, i) => ({t: i === 0 ? Math.max(c.t, TE.inT) : c.t, title: c.title})),
-    album_title: (document.getElementById('te-alb') || {}).value || '',
-    artist: (document.getElementById('te-art') || {}).value || '',
-    keep_original: !!(document.getElementById('te-keep') || {}).checked,
-    end: TE.outT >= TE.dur - 0.005 ? null : TE.outT,
-  });
-  if (!r) return;
-  delete engine._cache[sid];
-  (r.song_ids || []).forEach(id => delete engine._cache[id]);
-  _showSyncToast(`split into ${(r.song_ids || []).length} songs`);
-  _teClose();
-  await loadData();
-}
+window.addEventListener('resize', () => { if (S.se) S.se.dirty = true; });
 
 function _songArtistGo(song, e) {
   const split = s => (s || '').split(', ').map(x => x.trim()).filter(Boolean);
@@ -45523,7 +46029,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   })();
 
   window.addEventListener('beforeunload', () => {
-    if (!S.cur) return;
+    if (!S.cur || S.se) return;
     let pos = 0;
     if (engine.hasPaused) {
       pos = engine._pausedAt || 0;
