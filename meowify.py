@@ -1280,6 +1280,7 @@ def init_db():
             ('trim_start', 'REAL'),
             ('trim_end',   'REAL'),
             ('lyrics',     'TEXT'),
+            ('chapters',   'TEXT'),
         ]:
             if col not in _disp_cols:
                 c.execute(f'ALTER TABLE songs ADD COLUMN {col} {defn}')
@@ -6591,6 +6592,309 @@ def api_yt_stream_register():
         _YT_META.pop(next(iter(_YT_META)))
     return jsonify({'ok': True})
 
+_trim_locks = {}
+_trim_locks_guard = threading.Lock()
+_TRIM_CACHE_KEEP = 60
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f >= 0 else None
+
+def _file_in_use(fp, conn=None):
+    q = "SELECT 1 FROM songs WHERE file_path=? LIMIT 1"
+    if conn is not None:
+        return conn.execute(q, (fp,)).fetchone() is not None
+    with db() as c:
+        return c.execute(q, (fp,)).fetchone() is not None
+
+def _trim_cut(fp, start, end):
+    import hashlib
+    st = os.stat(fp)
+    start = float(start or 0)
+    key = hashlib.sha1(f'{fp}|{st.st_mtime_ns}|{st.st_size}|{start:.6f}|{(-1 if end is None else end):.6f}'.encode()).hexdigest()[:20]
+    d = ddir() / 'trimcache'
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / f'{key}.flac'
+    if out.exists() and out.stat().st_size > 0:
+        return out
+    with _trim_locks_guard:
+        lk = _trim_locks.setdefault(key, threading.Lock())
+    with lk:
+        if out.exists() and out.stat().st_size > 0:
+            return out
+        tmp = d / f'{key}.part.flac'
+        cmd = ['ffmpeg', '-v', 'error', '-y', '-ss', f'{start:.6f}', '-i', str(fp)]
+        if end is not None:
+            cmd += ['-t', f'{max(0.0, end - start):.6f}']
+        cmd += ['-vn', '-map', '0:a:0', '-c:a', 'flac', '-sample_fmt', 's16', '-compression_level', '0', str(tmp)]
+        r = _subrun(cmd, capture_output=True, timeout=300)
+        if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError('ffmpeg cut failed: ' + (r.stderr or b'').decode('utf-8', 'replace')[-300:])
+        os.replace(tmp, out)
+    try:
+        files = [p for p in d.glob('*.flac') if '.part.' not in p.name]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[_TRIM_CACHE_KEEP:]:
+            p.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return out
+
+def _burn_cut(src, dst, start, end):
+    ext = Path(dst).suffix.lower()
+    codec = ['-c:a', 'flac', '-c:v', 'copy'] if ext == '.flac' else ['-c', 'copy']
+    base = ['ffmpeg', '-v', 'error', '-y', '-ss', f'{start:.6f}', '-i', str(src)]
+    if end is not None:
+        base += ['-t', f'{max(0.0, end - start):.6f}']
+    err = ''
+    for maps in (['-map', '0'], ['-map', '0:a']):
+        Path(dst).unlink(missing_ok=True)
+        r = _subrun(base + maps + ['-map_metadata', '0'] + codec + [str(dst)], capture_output=True, timeout=600)
+        if r.returncode == 0 and Path(dst).exists() and Path(dst).stat().st_size > 0:
+            return
+        err = (r.stderr or b'').decode('utf-8', 'replace')[-300:]
+    Path(dst).unlink(missing_ok=True)
+    raise RuntimeError('ffmpeg cut failed: ' + err)
+
+def _trim_reanalyze(sid):
+    def _job():
+        try:
+            with db() as c:
+                r = c.execute("SELECT file_path, trim_start, trim_end FROM songs WHERE id=?", (sid,)).fetchone()
+            if not r or not r[0]:
+                return
+            p = r[0]
+            if r[1] or r[2]:
+                p = str(_trim_cut(r[0], float(r[1] or 0), float(r[2]) if r[2] else None))
+            lufs = _analyze_loudness(p)
+            if lufs is not None:
+                with db() as c:
+                    c.execute("UPDATE songs SET loudness_lufs=? WHERE id=?", (lufs, sid))
+        except Exception as e:
+            _log_server.warning(f'[trim] reanalyze {sid} failed: {e}')
+    _analysis_pool.submit(_job)
+
+@app.route('/api/songs/<sid>/chapters', methods=['GET'])
+def api_song_chapters_get(sid):
+    with db() as c:
+        row = c.execute("SELECT file_path, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
+    if not row:
+        return jsonify({'error': 'not found'}), 404
+    full = None
+    try:
+        full = get_meta(row[0]).get('duration')
+    except Exception:
+        pass
+    try:
+        chs = json.loads(row[3]) if row[3] else []
+    except Exception:
+        chs = []
+    return jsonify({'trim_start': row[1], 'trim_end': row[2], 'chapters': chs, 'full_duration': full,
+                    'ffmpeg': bool(shutil.which('ffmpeg'))})
+
+@app.route('/api/songs/<sid>/chapters', methods=['PUT'])
+def api_song_chapters_put(sid):
+    data = request.json or {}
+    out = []
+    for ch in (data.get('chapters') or []):
+        t = _num((ch or {}).get('t'))
+        if t is None:
+            continue
+        out.append({'t': round(t, 6), 'title': str((ch or {}).get('title') or '')[:200]})
+    out.sort(key=lambda x: x['t'])
+    with db() as c:
+        if not c.execute("SELECT 1 FROM songs WHERE id=?", (sid,)).fetchone():
+            return jsonify({'error': 'not found'}), 404
+        c.execute("UPDATE songs SET chapters=?, modified_at=? WHERE id=?",
+                  (json.dumps(out) if out else None, int(time.time()), sid))
+    return jsonify({'ok': True, 'chapters': out})
+
+@app.route('/api/songs/<sid>/trim', methods=['POST'])
+def api_song_trim(sid):
+    data = request.json or {}
+    mode = 'burn' if data.get('mode') == 'burn' else 'virtual'
+    with db() as c:
+        row = c.execute("SELECT file_path, trim_start, trim_end, chapters FROM songs WHERE id=?", (sid,)).fetchone()
+    if not row or not row[0] or not os.path.exists(row[0]):
+        return jsonify({'error': 'not found'}), 404
+    fp = row[0]
+    try:
+        full = float(get_meta(fp).get('duration') or 0)
+    except Exception:
+        full = 0.0
+    if not full:
+        return jsonify({'error': 'cannot read duration'}), 500
+    start = _num(data.get('start')) if 'start' in data else row[1]
+    start = start or 0.0
+    if start < 0.0005:
+        start = 0.0
+    end = _num(data.get('end')) if 'end' in data else row[2]
+    if end is None or end >= full - 0.005:
+        end = None
+    if start >= full or (end is not None and end <= start + 0.05):
+        return jsonify({'error': 'bad range'}), 400
+    clear = start == 0.0 and end is None
+    if mode == 'virtual':
+        if not clear and not shutil.which('ffmpeg'):
+            return jsonify({'error': 'virtual trim needs ffmpeg on this device'}), 501
+        new_dur = full if clear else (end if end is not None else full) - start
+        with db() as c:
+            c.execute("UPDATE songs SET trim_start=?, trim_end=?, duration=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                      (None if clear else (start or None), end, new_dur, int(time.time()), sid))
+        _trim_reanalyze(sid)
+        return jsonify({'ok': True, 'duration': new_dur})
+    if clear:
+        return jsonify({'error': 'nothing to burn'}), 400
+    if not shutil.which('ffmpeg'):
+        return jsonify({'error': 'burn needs ffmpeg on this device'}), 501
+    with db() as c:
+        others = c.execute("SELECT COUNT(*) FROM songs WHERE file_path=? AND id!=?", (fp, sid)).fetchone()[0]
+    if others:
+        return jsonify({'error': 'other songs share this file, burning would break them'}), 409
+    tmp = Path(fp).with_name(Path(fp).stem + '.cut' + Path(fp).suffix)
+    try:
+        _burn_cut(fp, tmp, start, end)
+        os.replace(tmp, fp)
+    except Exception as e:
+        Path(tmp).unlink(missing_ok=True)
+        return jsonify({'error': str(e)}), 500
+    hi = end if end is not None else full
+    try:
+        new_dur = float(get_meta(fp).get('duration') or 0) or (hi - start)
+    except Exception:
+        new_dur = hi - start
+    try:
+        chs = json.loads(row[3]) if row[3] else []
+    except Exception:
+        chs = []
+    chs = [{'t': round(x['t'] - start, 6), 'title': x.get('title', '')} for x in chs if start <= x['t'] < hi]
+    with db() as c:
+        c.execute("UPDATE songs SET trim_start=NULL, trim_end=NULL, duration=?, chapters=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                  (new_dur, json.dumps(chs) if chs else None, int(time.time()), sid))
+    _trim_reanalyze(sid)
+    return jsonify({'ok': True, 'duration': new_dur})
+
+@app.route('/api/songs/<sid>/split-chapters', methods=['POST'])
+def api_song_split_chapters(sid):
+    data = request.json or {}
+    mode = 'burn' if data.get('mode') == 'burn' else 'virtual'
+    keep_original = bool(data.get('keep_original', False))
+    with db() as c:
+        src = c.execute("SELECT file_path, cover_path, artist, title FROM songs WHERE id=?", (sid,)).fetchone()
+    if not src or not src[0] or not os.path.exists(src[0]):
+        return jsonify({'error': 'not found'}), 404
+    if not shutil.which('ffmpeg'):
+        return jsonify({'error': 'splitting needs ffmpeg on this device'}), 501
+    fp = src[0]
+    try:
+        full = float(get_meta(fp).get('duration') or 0)
+    except Exception:
+        full = 0.0
+    if not full:
+        return jsonify({'error': 'cannot read duration'}), 500
+    chs = []
+    for ch in (data.get('chapters') or []):
+        ch = ch or {}
+        t = _num(ch.get('t'))
+        if t is None or t >= full:
+            continue
+        chs.append({'t': t, 'title': str(ch.get('title') or '').strip()[:200], 'artist': str(ch.get('artist') or '').strip()})
+    chs.sort(key=lambda x: x['t'])
+    if len(chs) < 2:
+        return jsonify({'error': 'need at least 2 chapters'}), 400
+    for a, b in zip(chs, chs[1:]):
+        if b['t'] - a['t'] < 0.05:
+            return jsonify({'error': 'chapters too close together'}), 400
+    end_all = _num(data.get('end'))
+    if end_all is None or end_all > full:
+        end_all = full
+    segs = []
+    for i, ch in enumerate(chs):
+        segs.append((ch, ch['t'], chs[i + 1]['t'] if i + 1 < len(chs) else end_all))
+    album_title = (data.get('album_title') or src[3] or 'untitled').strip()
+    album_artist = (data.get('artist') or src[2] or '').strip()
+    ext = Path(fp).suffix
+    reuse_first = not keep_original
+    new_files = [None] * len(segs)
+    if mode == 'burn':
+        mkdirs()
+        made = []
+        try:
+            for i, (ch, s, e) in enumerate(segs):
+                dest = mdir() / f"{uuid.uuid4()}{ext}"
+                _burn_cut(fp, dest, s, e if e < full - 0.01 else None)
+                made.append(dest)
+                try:
+                    write_meta(str(dest), ch['title'] or f'{album_title} {i + 1}', ch['artist'] or album_artist, album_title, i + 1)
+                except Exception:
+                    pass
+                new_files[i] = str(dest)
+        except Exception as ex:
+            for p in made:
+                Path(p).unlink(missing_ok=True)
+            return jsonify({'error': str(ex)}), 500
+    now = int(time.time())
+    album_id = data.get('album_id') or str(uuid.uuid4())
+    song_ids = []
+    with db() as c:
+        if not c.execute("SELECT 1 FROM albums WHERE id=?", (album_id,)).fetchone():
+            c.execute("INSERT INTO albums (id,title,artist,cover_path,source,created_at) VALUES (?,?,?,?,?,?)",
+                      (album_id, album_title, album_artist, src[1], 'local', now))
+        for i, (ch, s, e) in enumerate(segs):
+            ttl = ch['title'] or f'{album_title} {i + 1}'
+            art = ch['artist'] or album_artist
+            dur = e - s
+            if mode == 'burn':
+                fpath, ts, te = new_files[i], None, None
+            else:
+                fpath = fp
+                ts = s if s > 0 else None
+                te = e if e < full - 0.01 else None
+            if i == 0 and reuse_first:
+                nid = sid
+                sync_id = c.execute("SELECT sync_id FROM songs WHERE id=?", (sid,)).fetchone()[0]
+                c.execute("UPDATE album_tracks SET song_id=NULL WHERE song_id=?", (sid,))
+                c.execute("UPDATE songs SET title=?, artist=?, album=?, album_id=?, track_num=?, duration=?, file_path=?, "
+                          "trim_start=?, trim_end=?, chapters=NULL, loudness_lufs=NULL, modified_at=? WHERE id=?",
+                          (ttl, art, album_title, album_id, i + 1, dur, fpath, ts, te, now, sid))
+            else:
+                nid = str(uuid.uuid4())
+                sync_id = str(uuid.uuid4())
+                c.execute("INSERT INTO songs (id,sync_id,title,artist,album,duration,file_path,cover_path,source,source_id,"
+                          "added_at,modified_at,album_id,track_num,play_count,last_played,trim_start,trim_end) "
+                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (nid, sync_id, ttl, art, album_title, dur, fpath, src[1], 'local', None,
+                           now, now, album_id, i + 1, 0, None, ts, te))
+            c.execute("INSERT INTO album_tracks (id, album_id, song_id, title, artist, track_num) VALUES (?,?,?,?,?,?)",
+                      (str(uuid.uuid4()), album_id, nid, ttl, art, i + 1))
+            try:
+                _upsert_song_artists(c, nid, art, '')
+            except Exception:
+                pass
+            if sync_id:
+                _record_sync_action('song_set_album', sync_id, target2=album_id, conn=c)
+            song_ids.append((nid, art, ttl))
+        if keep_original:
+            c.execute("UPDATE songs SET chapters=?, modified_at=? WHERE id=?",
+                      (json.dumps([{'t': round(ch['t'], 6), 'title': ch['title']} for ch in chs]), now, sid))
+    if mode == 'burn' and reuse_first and fp and not _file_in_use(fp):
+        try:
+            os.remove(fp)
+        except Exception:
+            pass
+    for nid, art, ttl in song_ids:
+        if nid != sid:
+            try:
+                _stats_link_song(nid, art, ttl)
+            except Exception:
+                pass
+        _trim_reanalyze(nid)
+    return jsonify({'ok': True, 'album_id': album_id, 'song_ids': [x[0] for x in song_ids]})
+
 @app.route('/audio/<sid>')
 def audio(sid):
     if not re.fullmatch(r'[\w\-]+', sid): return '', 400
@@ -6598,7 +6902,7 @@ def audio(sid):
     if sid.startswith('ytg_'): return _yt_stream_response(_yt_ghost_vid(sid[4:]) or '')
     with db() as c:
         row = c.execute(
-            "SELECT file_path, cover_path, title, artist, album, source, source_id, sync_id FROM songs WHERE id=?",
+            "SELECT file_path, cover_path, title, artist, album, source, source_id, sync_id, trim_start, trim_end FROM songs WHERE id=?",
             (sid,)
         ).fetchone()
     if not row:
@@ -6633,6 +6937,13 @@ def audio(sid):
             except Exception as _e:
                 _log_server.warning(f'[audio]   mdir() list failed: {_e}')
         return '', 404
+    if row[8] or row[9]:
+        try:
+            cut = _trim_cut(fp, float(row[8] or 0), float(row[9]) if row[9] else None)
+            return send_file(str(cut), mimetype='audio/flac', conditional=True)
+        except Exception as _e:
+            _log_server.warning(f'[audio] trim cut failed for {sid}: {_e}')
+            return '', 503
     return send_file(fp, mimetype=mimetypes.guess_type(fp)[0] or 'audio/mpeg', conditional=True)
 
 @app.route('/cover/<sid>')
@@ -7419,7 +7730,7 @@ def api_del_song(sid):
                     if alb_row and alb_row[0]:
                         try: Path(alb_row[0]).unlink(missing_ok=True)
                         except Exception: pass
-    if file_path:
+    if file_path and not _file_in_use(file_path):
         try: os.remove(file_path)
         except Exception: pass
     _safe_remove_cover(cover_path, exclude_song_id=sid)
@@ -11097,7 +11408,7 @@ def _dbx_apply_song_delete(c, song_sync_id):
                 c.execute("DELETE FROM album_tracks WHERE album_id=?", (album_id,))
                 c.execute("DELETE FROM albums WHERE id=?", (album_id,))
                 _record_sync_action('album_delete', album_id, conn=c)
-    if file_path:
+    if file_path and not _file_in_use(file_path, c):
         try: os.remove(file_path)
         except Exception: pass
     if cover_path:
