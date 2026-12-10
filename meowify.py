@@ -18928,7 +18928,6 @@ body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!impo
 .hm-body{flex:1;min-height:0;overflow:hidden;position:relative;display:grid;gap:4px;align-content:start;grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(112px,1fr))}
 .hm-body.hm-songs{display:block;overflow:hidden auto}
 .hm-songs .song-table{min-width:0;margin:0}
-.hm-hero>.hm-card:first-child{grid-area:span 2/span 2}
 #lib-subnav:not([data-tab="home"])+#lib-content{padding-top:14px}
 .hm-songs .song-row{grid-template-columns:32px minmax(0,1fr) auto auto!important}
 .hm-body.hm-row{grid-auto-flow:column;grid-auto-columns:144px;grid-template-columns:none;overflow-x:auto;scrollbar-width:none}
@@ -32885,11 +32884,6 @@ function _hmBalance(wrap) {
     const body = p.querySelector('.hm-body'), chrome = p.offsetHeight - body.offsetHeight;
     let h = size[p.dataset.k][1] * 64;
     if (body.classList.contains('hm-row')) h = chrome + (body.firstElementChild?.offsetHeight || 0);
-    else if (body.classList.contains('hm-hero') && body.children[1]) {
-      const row = body.children[1].offsetHeight + 4, n = Math.max(2, Math.round((h - chrome) / row));
-      h = chrome + n * row - 4;
-      for (const card of body.children) card.style.visibility = card.offsetTop >= n * row - 4 ? 'hidden' : '';
-    }
     const line = lines.get(p.offsetTop) || lines.set(p.offsetTop, { h: 0, list: [] }).get(p.offsetTop);
     line.h = Math.max(line.h, h); line.list.push(p);
   });
@@ -32989,7 +32983,7 @@ function _hmShelf(k) {
   if (k === 'artists') return _hmRankArtists(S.artists || []).slice(0, 40).map(_hmArtist).join('');
   const field = HM_FIELD[k];
   const list = _hmLists[k] = S.library.filter(s => k === 'added' || s[field]).sort((a, b) => b[field] > a[field] ? 1 : b[field] < a[field] ? -1 : 0);
-  if (k !== 'added' && list.length) {
+  if (list.length) {
     const cols = ['num', 'title', 'duration', 'menu'];
     const opts = { view: 'library', cols, template: buildGridTemplate(cols) };
     // rows read S.viewSongs while being built and when played
@@ -32999,7 +32993,7 @@ function _hmShelf(k) {
     S.viewSongs = prev; _rebuildViewIdx();
     return `<div class="song-table" style="${_tableStyle(cols)};--song-table-min-w:0px">${rows}</div>`;
   }
-  return list.slice(0, 40).map((s, i) => _hmCard(s.cover_path ? `/cover/${s.id}` : '', s.title, s.artist, `playFromList(_hmLists.${k},${i})`)).join('');
+  return '';
 }
 function renderLibHome(el) {
   const c = _hmCfg();
@@ -33010,7 +33004,7 @@ function renderLibHome(el) {
   }
   const panels = c.order.filter(k => !c.off.includes(k)).map(k => {
     const cards = _hmShelf(k);
-    const kind = k === 'added' ? 'hm-hero' : HM_FIELD[k] ? 'hm-songs' : '';
+    const kind = HM_FIELD[k] ? 'hm-songs' : '';
     return cards ? `<section class="hm-panel" data-k="${k}"><div class="hm-head"><span style="cursor:pointer" onclick="hmSeeAll('${k}')">${HM_PANELS[k]}${k === 'played' ? '' : ' ›'}</span><button class="hm-dots" onclick="hmMenu(event,'${k}')">⋮</button></div><div class="hm-body ${kind}">${cards}</div><i class="hm-grip"></i></section>` : '';
   }).join('');
   const scrolls = {};
