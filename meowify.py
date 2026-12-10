@@ -6895,6 +6895,56 @@ def api_song_split_chapters(sid):
         _trim_reanalyze(nid)
     return jsonify({'ok': True, 'album_id': album_id, 'song_ids': [x[0] for x in song_ids]})
 
+def _song_peaks(fp):
+    import hashlib
+    from array import array
+    st = os.stat(fp)
+    key = hashlib.sha1(f'{fp}|{st.st_mtime_ns}|{st.st_size}|pk200'.encode()).hexdigest()[:20]
+    d = ddir() / 'peakcache'
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / f'{key}.bin'
+    if out.exists() and out.stat().st_size > 0:
+        return out.read_bytes()
+    r = _subrun(['ffmpeg', '-v', 'error', '-i', str(fp), '-vn', '-map', '0:a:0', '-ac', '1', '-ar', '8000', '-f', 's16le', '-'],
+                capture_output=True, timeout=300)
+    raw = r.stdout or b''
+    if r.returncode != 0 or len(raw) < 2:
+        raise RuntimeError('ffmpeg peaks failed: ' + (r.stderr or b'').decode('utf-8', 'replace')[-300:])
+    a = array('h')
+    a.frombytes(raw[:len(raw) // 2 * 2])
+    if sys.byteorder == 'big':
+        a.byteswap()
+    res = bytearray()
+    for i in range(0, len(a), 40):
+        ch = a[i:i + 40]
+        res.append(min(255, max(max(ch), -min(ch)) >> 7))
+    data = bytes(res)
+    out.write_bytes(data)
+    return data
+
+@app.route('/api/songs/<sid>/peaks')
+def api_song_peaks(sid):
+    import base64
+    with db() as c:
+        r = c.execute("SELECT file_path FROM songs WHERE id=?", (sid,)).fetchone()
+    if not r or not r[0] or not os.path.exists(r[0]):
+        return jsonify({'error': 'not found'}), 404
+    if not shutil.which('ffmpeg'):
+        return jsonify({'error': 'waveform needs ffmpeg on this device'}), 501
+    try:
+        data = _song_peaks(r[0])
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    return jsonify({'rate': 200, 'peaks': base64.b64encode(data).decode()})
+
+@app.route('/audio-src/<sid>')
+def audio_src(sid):
+    with db() as c:
+        r = c.execute("SELECT file_path FROM songs WHERE id=?", (sid,)).fetchone()
+    if not r or not r[0] or not os.path.exists(r[0]):
+        return '', 404
+    return send_file(r[0], mimetype=mimetypes.guess_type(r[0])[0] or 'audio/mpeg', conditional=True)
+
 @app.route('/audio/<sid>')
 def audio(sid):
     if not re.fullmatch(r'[\w\-]+', sid): return '', 400
@@ -18308,6 +18358,19 @@ input[type=range].vol{
 }
 .inp:focus{border-color:var(--color-primary)}
 textarea.inp{resize:none;min-height:40px;overflow:hidden}
+.mbox:has(#te-root){width:min(980px,96vw);max-width:96vw}
+#te-root{display:flex;flex-direction:column;gap:8px}
+#te-cv{width:100%;height:150px;display:block;border-radius:var(--radius-md);background:var(--color-surface-container-high);touch-action:none;cursor:crosshair}
+.te-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font:var(--type-label-medium);color:var(--color-on-surface-variant)}
+.te-sec{font:var(--type-title-small);margin-top:8px}
+.te-row{display:flex;align-items:center;gap:4px;padding:3px 6px;border-radius:var(--radius-md);border:1px solid transparent}
+.te-row.on{border-color:var(--color-primary)}
+.te-lab{width:28px;flex:none;font:var(--type-label-medium);color:var(--color-on-surface-variant)}
+.te-time{flex:none!important;width:112px;padding:6px 8px!important;font-variant-numeric:tabular-nums;text-align:center}
+.te-ttl{min-width:0;padding:6px 10px!important}
+.te-prod{font:var(--type-label-small);color:var(--color-on-surface-variant);white-space:nowrap;max-width:30%;overflow:hidden;text-overflow:ellipsis}
+.te-acts{display:flex;gap:6px;flex-wrap:wrap}
+#te-paste{min-height:70px!important;resize:vertical!important;overflow:auto!important}
 /* add view */
 .add-panel{max-width:620px;margin:0 auto;width:100%}
 .url-preview-card{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:var(--radius-md);background:var(--color-surface-container);border:1px solid var(--color-outline-variant)}
@@ -38412,6 +38475,7 @@ function songCtx(e, sid, pid, qctx) {
   if (!multi) items.push({icon:'<svg viewBox="0 0 28 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="display:block" shape-rendering="geometricPrecision"><circle cx="12" cy="12" r="11" stroke-dasharray="54 15" stroke-dashoffset="-12"></circle><path d="M 21 10.5 L 23 12.5 L 25 10.5" fill="none" style="transform: rotate(355deg);transform-origin: 12px 12px;"></path></svg>', label:'rescan metadata', fn:()=> rescanSong(sid)});
   if (multi) items.push({icon:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="1em" height="1em"><path fill="currentColor" d="M12.897 1.235c-.36.001-.722.013-1.08.017-.218-.028-.371.225-.352.416-.035 1.012.023 2.025-.016 3.036-.037.841-.555 1.596-1.224 2.08-.5.345-1.118.435-1.671.663.121.78.434 1.556 1.057 2.07 1.189 1.053 3.224.86 4.17-.426.945-1.071.453-2.573.603-3.854.286-.48.937-.132 1.317-.49-.34-1.249-.81-2.529-1.725-3.472a11.125 11.125 0 00-1.08-.04zm-10.42.006C.53 2.992-.386 5.797.154 8.361c.384 2.052 1.682 3.893 3.45 4.997.134-.23.23-.476.09-.73-.95-2.814-.138-6.119 1.986-8.19.014-.986.043-1.976-.003-2.961l-.188-.214c-1.003-.051-2.008 0-3.01-.022zm17.88.055l-.205.356c.265.938.6 1.862.72 2.834.58 3.546-.402 7.313-2.614 10.14-1.816 2.353-4.441 4.074-7.334 4.773-2.66.66-5.514.45-8.064-.543-.068.079-.207.237-.275.318 2.664 2.629 6.543 3.969 10.259 3.498 3.075-.327 5.995-1.865 8.023-4.195 1.935-2.187 3.083-5.07 3.125-7.992.122-3.384-1.207-6.819-3.636-9.19z"/></svg>', label:`auto-fix genius (${ids.length})`, fn:()=> bulkGeniusFix(ids)});
   items.push({sep:true});
+  if (!multi && !qctx) items.splice(items.length - 1, 0, {icon:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.1" y2="15.9"/><line x1="14.5" y1="14.5" x2="20" y2="20"/><line x1="8.1" y1="8.1" x2="12" y2="12"/></svg>', label:'trim / chapters', fn:()=> trimEditor(sid)});
   items.push({icon: ICON_DELETE, label: multi ? `delete (${ids.length})` : 'delete from library', err:true, fn:()=> multi ? bulkDelete() : delSong(sid)});
   if (qctx) {
     // queue flavour: play jumps inside the queue, list-only and selection-bound items go, remove from queue joins
@@ -38425,6 +38489,339 @@ function songCtx(e, sid, pid, qctx) {
     items.splice(_ix < 0 ? items.length : _ix, 0, {icon: ICON_REMOVE, label: multi ? `remove from queue (${ids.length})` : 'remove from queue', fn: () => _removeQueueRowsAt(qctx.qi, sid)});
   }
   showCtx(e, items);
+}
+
+// ── trim / chapters editor ────────────────────────────────────────────────
+let TE = null;
+function _teFmt(t) {
+  if (t == null || !isFinite(t)) return '';
+  const ms = Math.round(Math.max(0, t) * 1000);
+  const h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000) % 60, s = Math.floor(ms / 1000) % 60, r = ms % 1000;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0') + '.' + String(r).padStart(3, '0');
+}
+function _teParse(v) {
+  v = String(v || '').trim().replace(',', '.');
+  if (!v) return null;
+  const p = v.split(':');
+  if (p.length > 3 || p.some(x => x === '' || isNaN(+x))) return null;
+  return p.reduce((a, x) => a * 60 + +x, 0);
+}
+function _teParsePaste(txt) {
+  const out = [];
+  for (const ln of String(txt || '').split(/\r?\n/)) {
+    const m = ln.match(/^\s*\[?((?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d+)?)\]?\s*[-–—]?\s*(.*)$/);
+    if (!m) continue;
+    let rest = m[2].replace(/^\d+\s*[.)\-]\s*/, '').trim(), prod = '';
+    const pm = rest.match(/^(.*?)\s+\(?prod\.?\s+(?:by\s+)?(.+?)\)?$/i);
+    if (pm) { rest = pm[1].trim(); prod = pm[2].trim(); }
+    const t = _teParse(m[1]);
+    if (t != null) out.push({t, title: rest, prod});
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+async function _teCall(method, path, body) {
+  let r;
+  try { r = await api(method, path, body); } catch (e) { _showSyncToast(String(e && e.message || e)); return null; }
+  if (!r || r.error) { _showSyncToast((r && r.error) || 'failed'); return null; }
+  return r;
+}
+async function trimEditor(sid) {
+  const song = S.library.find(s => s.id === sid);
+  if (!song) return;
+  const info = await _teCall('GET', `/api/songs/${sid}/chapters`);
+  if (!info) return;
+  const dur = +info.full_duration || 0;
+  if (!dur) { _showSyncToast('cant read the length of this song'); return; }
+  if (TE && TE.audio) TE.audio.pause();
+  TE = {sid, dur, rate: 200, peaks: null, v0: 0, v1: dur, inT: +info.trim_start || 0, outT: +info.trim_end || dur,
+        chs: (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})), sel: null,
+        head: +info.trim_start || 0, audio: null, raf: 0, arm: null};
+  const b = (lab, fn, id, cls) => `<button class="btn ${cls || 'btn-out'} mu-ripple"${id ? ` id="${id}"` : ''} onclick="${fn}">${lab}</button>`;
+  const ff = info.ffmpeg ? '' : `<div class="te-bar">no ffmpeg on this device, trim / split wont work here</div>`;
+  showModal('trim & chapters', `<div id="te-root">${ff}
+    <canvas id="te-cv"></canvas>
+    <div class="te-bar">${b('▶', '_teToggle()', 'te-play')}<span id="te-range"></span><span style="flex:1"></span>${b('−', '_teZoom(2)')}${b('+', '_teZoom(0.5)')}${b('fit', '_teView(0,TE.dur);_teDraw()')}${b('chapter at playhead', '_teAddCh()')}${b('selected → playhead', '_teSelToHead()')}</div>
+    <div class="te-sec">trim</div>
+    <div id="te-trim"></div>
+    <div class="te-acts">${b('apply trim (keep file)', "_teTrim('virtual')", '', 'btn-fill')}${b('burn into file', "_teTrim('burn')", 'te-burn')}${b('reset trim', '_teClearTrim()')}</div>
+    <div class="te-sec">chapters</div>
+    <textarea class="inp" id="te-paste" spellcheck="false" placeholder="paste timestamps, eg&#10;0:00 1. New Image prod m8i&#10;2:01 2. Roach prod m8i"></textarea>
+    <div class="te-acts">${b('replace chapters from paste', '_tePaste()')}${b('save chapters', '_teSaveCh()', '', 'btn-fill')}</div>
+    <div id="te-list"></div>
+    <div class="te-sec">split into album</div>
+    <div class="te-row"><input class="inp" id="te-alb" value="${esc(song.album || song.title || '')}" placeholder="album title" autocomplete="off"><input class="inp" id="te-art" value="${esc(song.artist || '')}" placeholder="artist" autocomplete="off"></div>
+    <label class="te-bar"><input type="checkbox" id="te-keep"> keep the long song too (with chapters)</label>
+    <div class="te-acts">${b('split (keep file)', "_teSplit('virtual')", 'te-sv')}${b('split into separate files', "_teSplit('burn')", 'te-sb')}</div>
+  </div>`, b('close', '_teClose()'));
+  requestAnimationFrame(() => { _teBind(); _teList(); _teDraw(); });
+  api('GET', `/api/songs/${sid}/peaks`).then(r => {
+    if (!TE || TE.sid !== sid || !r || r.error) return;
+    TE.rate = r.rate;
+    TE.peaks = Uint8Array.from(atob(r.peaks), c => c.charCodeAt(0));
+    _teDraw();
+  }).catch(() => {});
+}
+function _teClose() {
+  if (TE && TE.audio) TE.audio.pause();
+  closeModal();
+}
+function _teMarks() {
+  return [{k: 'in', o: null, t: TE.inT}, {k: 'out', o: null, t: TE.outT}, ...TE.chs.map(o => ({k: 'ch', o, t: o.t}))];
+}
+function _teGet(k, i) { return k === 'in' ? TE.inT : k === 'out' ? TE.outT : (TE.chs[i] ? TE.chs[i].t : 0); }
+function _tePut(k, o, t) {
+  t = Math.min(TE.dur, Math.max(0, t));
+  if (k === 'in') TE.inT = Math.min(t, TE.outT - 0.05);
+  else if (k === 'out') TE.outT = Math.max(t, TE.inT + 0.05);
+  else if (o) o.t = t;
+}
+function _teView(a, b) {
+  const span = Math.min(TE.dur, Math.max(0.05, b - a));
+  a = Math.max(0, Math.min(TE.dur - span, a));
+  TE.v0 = a; TE.v1 = a + span;
+}
+function _teZoom(f) {
+  const s = TE.sel, c = s ? (s.k === 'ch' ? s.o.t : _teGet(s.k)) : TE.head;
+  const span = (TE.v1 - TE.v0) * f;
+  _teView(c - span / 2, c + span / 2);
+  _teDraw();
+}
+function _teDraw() {
+  const c = document.getElementById('te-cv');
+  if (!c || !TE) return;
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const cs = getComputedStyle(document.documentElement), col = (n, d) => cs.getPropertyValue(n).trim() || d;
+  const span = TE.v1 - TE.v0, x = t => (t - TE.v0) / span * w;
+  if (TE.peaks) {
+    g.fillStyle = col('--color-on-surface-variant', '#999');
+    const pk = TE.peaks, r = TE.rate;
+    for (let px = 0; px < w; px++) {
+      const a = Math.floor((TE.v0 + px / w * span) * r), e = Math.max(a + 1, Math.floor((TE.v0 + (px + 1) / w * span) * r));
+      let m = 0;
+      for (let i = a; i < e && i < pk.length; i++) if (pk[i] > m) m = pk[i];
+      const hh = Math.max(0.5, Math.sqrt(m / 255) * (h / 2 - 6));
+      g.fillRect(px, h / 2 - hh, 1, hh * 2);
+    }
+  } else {
+    g.fillStyle = col('--color-on-surface-variant', '#999');
+    g.font = '12px sans-serif';
+    g.fillText('loading waveform…', 10, h / 2);
+  }
+  g.fillStyle = 'rgba(0,0,0,.45)';
+  if (TE.inT > TE.v0) g.fillRect(0, 0, Math.min(w, x(TE.inT)), h);
+  if (TE.outT < TE.v1) { const xo = Math.max(0, x(TE.outT)); g.fillRect(xo, 0, w - xo, h); }
+  const prim = col('--color-primary', '#8af'), ter = col('--color-tertiary', '#fa8');
+  for (const m of _teMarks()) {
+    if (m.t < TE.v0 || m.t > TE.v1) continue;
+    const s = TE.sel && TE.sel.k === m.k && (m.k !== 'ch' || TE.sel.o === m.o);
+    const xx = Math.round(x(m.t)) + 0.5;
+    g.strokeStyle = m.k === 'ch' ? ter : prim;
+    g.lineWidth = s ? 3 : 1.5;
+    g.beginPath(); g.moveTo(xx, 0); g.lineTo(xx, h); g.stroke();
+    g.fillStyle = g.strokeStyle;
+    g.font = '11px sans-serif';
+    g.fillText(m.k === 'ch' ? String(TE.chs.indexOf(m.o) + 1) : m.k, xx + 3, m.k === 'out' ? h - 4 : 12);
+  }
+  if (TE.head >= TE.v0 && TE.head <= TE.v1) {
+    g.strokeStyle = col('--color-on-surface', '#fff');
+    g.lineWidth = 1;
+    const xh = Math.round(x(TE.head)) + 0.5;
+    g.beginPath(); g.moveTo(xh, 0); g.lineTo(xh, h); g.stroke();
+  }
+  const rg = document.getElementById('te-range');
+  if (rg) rg.textContent = `${_teFmt(TE.v0)} – ${_teFmt(TE.v1)}  ·  playhead ${_teFmt(TE.head)}`;
+}
+function _teBind() {
+  const c = document.getElementById('te-cv');
+  if (!c) return;
+  const tAt = e => { const r = c.getBoundingClientRect(); return TE.v0 + (e.clientX - r.left) / r.width * (TE.v1 - TE.v0); };
+  c.addEventListener('pointerdown', e => {
+    if (!TE) return;
+    c.setPointerCapture(e.pointerId);
+    const r = c.getBoundingClientRect(), px = e.clientX - r.left, span = TE.v1 - TE.v0;
+    let hit = null, best = 8;
+    for (const m of _teMarks()) { const d = Math.abs((m.t - TE.v0) / span * r.width - px); if (d < best) { best = d; hit = m; } }
+    const st = {x: e.clientX, v0: TE.v0, v1: TE.v1, moved: false};
+    if (hit) { TE.sel = {k: hit.k, o: hit.o}; _teHl(); }
+    const mv = ev => {
+      if (Math.abs(ev.clientX - st.x) > 3) st.moved = true;
+      if (!st.moved) return;
+      if (hit) { _tePut(hit.k, hit.o, tAt(ev)); _teSync(); }
+      else { const dt = (ev.clientX - st.x) / r.width * (st.v1 - st.v0); _teView(st.v0 - dt, st.v1 - dt); }
+      _teDraw();
+    };
+    const up = ev => {
+      c.removeEventListener('pointermove', mv); c.removeEventListener('pointerup', up); c.removeEventListener('pointercancel', up);
+      if (!st.moved && !hit) {
+        TE.head = Math.max(0, Math.min(TE.dur, tAt(ev)));
+        if (TE.audio && !TE.audio.paused) TE.audio.currentTime = TE.head;
+      }
+      if (hit && hit.k === 'ch' && st.moved) { TE.chs.sort((a, b) => a.t - b.t); _teList(); }
+      _teDraw();
+    };
+    c.addEventListener('pointermove', mv); c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
+  });
+  c.addEventListener('wheel', e => {
+    if (!TE) return;
+    e.preventDefault();
+    if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      const d = (e.deltaX || e.deltaY) / c.clientWidth * (TE.v1 - TE.v0);
+      _teView(TE.v0 + d, TE.v1 + d);
+    } else {
+      const t = tAt(e), f = Math.exp(e.deltaY * 0.0015);
+      _teView(t - (t - TE.v0) * f, t + (TE.v1 - t) * f);
+    }
+    _teDraw();
+  }, {passive: false});
+  if (!window._teResizeBound) { window._teResizeBound = true; window.addEventListener('resize', () => _teDraw()); }
+}
+function _teRow(k, i, lab, t, extra) {
+  const nb = d => `<button class="lye-mini" title="${d}s" onclick="event.stopPropagation();_teNudge('${k}',${i},${d})">${d.replace('0.', '.')}</button>`;
+  return `<div class="te-row" data-k="${k}" data-i="${i}" onclick="_teSelIx('${k}',${i})"><span class="te-lab">${lab}</span>${nb('-0.1')}${nb('-0.01')}<input class="inp te-time" id="te-t-${k === 'ch' ? i : k}" value="${_teFmt(t)}" onfocus="_teSelIx('${k}',${i})" onchange="_teSetT('${k}',${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()">${nb('+0.01')}${nb('+0.1')}<button class="lye-mini" title="play from here" onclick="event.stopPropagation();_tePlayAt(_teGet('${k}',${i}))">▶</button>${extra || ''}</div>`;
+}
+function _teList() {
+  if (!TE) return;
+  const tr = document.getElementById('te-trim'), li = document.getElementById('te-list');
+  if (tr) tr.innerHTML = _teRow('in', 0, 'in', TE.inT) + _teRow('out', 0, 'out', TE.outT);
+  if (li) li.innerHTML = TE.chs.length ? TE.chs.map((c, i) => _teRow('ch', i, String(i + 1), c.t,
+    `<input class="inp te-ttl" value="${esc(c.title)}" placeholder="title" oninput="TE.chs[${i}].title=this.value" onclick="event.stopPropagation()">${c.prod ? `<span class="te-prod" title="prod ${esc(c.prod)}">prod ${esc(c.prod)}</span>` : ''}<button class="lye-mini" title="remove" onclick="event.stopPropagation();TE.chs.splice(${i},1);_teList();_teDraw()">×</button>`)).join('')
+    : `<div class="te-bar">no chapters yet, paste timestamps or add one at the playhead</div>`;
+  _teHl();
+}
+function _teHl() {
+  document.querySelectorAll('#te-root .te-row[data-k]').forEach(r => {
+    const k = r.dataset.k;
+    const on = TE.sel && TE.sel.k === k && (k !== 'ch' || TE.chs[+r.dataset.i] === TE.sel.o);
+    r.classList.toggle('on', !!on);
+  });
+}
+function _teSync() {
+  const set = (id, t) => { const el = document.getElementById(id); if (el && el !== document.activeElement) el.value = _teFmt(t); };
+  set('te-t-in', TE.inT); set('te-t-out', TE.outT);
+  TE.chs.forEach((c, i) => set('te-t-' + i, c.t));
+}
+function _teSelIx(k, i) {
+  TE.sel = {k, o: k === 'ch' ? TE.chs[i] : null};
+  const t = _teGet(k, i);
+  if (t < TE.v0 || t > TE.v1) { const span = TE.v1 - TE.v0; _teView(t - span / 2, t + span / 2); }
+  _teHl(); _teDraw();
+}
+function _teNudge(k, i, d) {
+  _tePut(k, k === 'ch' ? TE.chs[i] : null, _teGet(k, i) + d);
+  _teSync(); _teDraw();
+  if (TE.audio && !TE.audio.paused) _tePlayAt(_teGet(k, i));
+}
+function _teSetT(k, i, v) {
+  const t = _teParse(v);
+  if (t != null) _tePut(k, k === 'ch' ? TE.chs[i] : null, t);
+  if (k === 'ch' && t != null) { TE.chs.sort((a, b) => a.t - b.t); _teList(); } else _teSync();
+  _teDraw();
+}
+function _teAddCh() {
+  const o = {t: TE.head, title: '', prod: ''};
+  TE.chs.push(o); TE.chs.sort((a, b) => a.t - b.t);
+  TE.sel = {k: 'ch', o};
+  _teList(); _teDraw();
+}
+function _teSelToHead() {
+  if (!TE.sel) { _showSyncToast('select a marker first'); return; }
+  _tePut(TE.sel.k, TE.sel.o, TE.head);
+  if (TE.sel.k === 'ch') { TE.chs.sort((a, b) => a.t - b.t); _teList(); } else _teSync();
+  _teDraw();
+}
+function _tePaste() {
+  const el = document.getElementById('te-paste');
+  const chs = _teParsePaste(el ? el.value : '').filter(c => c.t < TE.dur);
+  if (!chs.length) { _showSyncToast('no timestamps found'); return; }
+  TE.chs = chs; TE.sel = null;
+  _teList(); _teDraw();
+}
+async function _tePlayAt(t) {
+  if (!TE) return;
+  if (!TE.audio) { TE.audio = new Audio('/audio-src/' + TE.sid); TE.audio.preload = 'auto'; }
+  if (S.isPlaying) { try { await togglePlay(); } catch (e) {} }
+  TE.head = Math.max(0, Math.min(TE.dur, t));
+  TE.audio.currentTime = TE.head;
+  try { await TE.audio.play(); } catch (e) { return; }
+  _teLoop(); _teBtn();
+}
+function _teToggle() {
+  if (TE.audio && !TE.audio.paused) { TE.audio.pause(); _teBtn(); }
+  else _tePlayAt(TE.head);
+}
+function _teBtn() {
+  const b = document.getElementById('te-play');
+  if (b) b.textContent = TE && TE.audio && !TE.audio.paused ? '⏸' : '▶';
+}
+function _teLoop() {
+  cancelAnimationFrame(TE.raf);
+  const f = () => {
+    if (!TE || !TE.audio) return;
+    if (!document.getElementById('te-root')) { TE.audio.pause(); return; }
+    TE.head = TE.audio.currentTime;
+    const span = TE.v1 - TE.v0;
+    if (!TE.audio.paused && (TE.head > TE.v1 || TE.head < TE.v0)) _teView(TE.head - span * 0.1, TE.head + span * 0.9);
+    _teDraw();
+    if (!TE.audio.paused) TE.raf = requestAnimationFrame(f); else _teBtn();
+  };
+  TE.raf = requestAnimationFrame(f);
+}
+function _teArm(id, label) {
+  const b = document.getElementById(id);
+  if (!b) return true;
+  if (TE.arm === id) { TE.arm = null; b.textContent = b.dataset.l; return true; }
+  if (TE.arm) { const o = document.getElementById(TE.arm); if (o) o.textContent = o.dataset.l; }
+  TE.arm = id; b.dataset.l = b.textContent; b.textContent = label;
+  setTimeout(() => { if (TE && TE.arm === id) { TE.arm = null; b.textContent = b.dataset.l; } }, 4000);
+  return false;
+}
+async function _teTrim(mode) {
+  if (mode === 'burn' && !_teArm('te-burn', 'click again, cant undo')) return;
+  const sid = TE.sid;
+  const r = await _teCall('POST', `/api/songs/${sid}/trim`, {start: TE.inT, end: TE.outT >= TE.dur - 0.005 ? null : TE.outT, mode});
+  if (!r) return;
+  delete engine._cache[sid];
+  _showSyncToast(mode === 'burn' ? 'file trimmed' : 'trim saved');
+  await loadData();
+  if (mode === 'burn') _teClose();
+}
+async function _teClearTrim() {
+  TE.inT = 0; TE.outT = TE.dur;
+  _teSync(); _teDraw();
+  const r = await _teCall('POST', `/api/songs/${TE.sid}/trim`, {start: 0, end: null, mode: 'virtual'});
+  if (!r) return;
+  delete engine._cache[TE.sid];
+  _showSyncToast('trim removed');
+  await loadData();
+}
+async function _teSaveCh() {
+  const r = await _teCall('PUT', `/api/songs/${TE.sid}/chapters`, {chapters: TE.chs.map(c => ({t: c.t, title: c.title}))});
+  if (r) _showSyncToast(TE.chs.length ? 'chapters saved' : 'chapters cleared');
+}
+async function _teSplit(mode) {
+  const chs = TE.chs.filter(c => c.t >= TE.inT - 0.0005 && c.t < TE.outT);
+  if (chs.length < 2) { _showSyncToast('need at least 2 chapters inside the trim range'); return; }
+  if (!_teArm(mode === 'burn' ? 'te-sb' : 'te-sv', `click again to split into ${chs.length}`)) return;
+  const sid = TE.sid;
+  const r = await _teCall('POST', `/api/songs/${sid}/split-chapters`, {
+    mode,
+    chapters: chs.map((c, i) => ({t: i === 0 ? Math.max(c.t, TE.inT) : c.t, title: c.title})),
+    album_title: (document.getElementById('te-alb') || {}).value || '',
+    artist: (document.getElementById('te-art') || {}).value || '',
+    keep_original: !!(document.getElementById('te-keep') || {}).checked,
+    end: TE.outT >= TE.dur - 0.005 ? null : TE.outT,
+  });
+  if (!r) return;
+  delete engine._cache[sid];
+  (r.song_ids || []).forEach(id => delete engine._cache[id]);
+  _showSyncToast(`split into ${(r.song_ids || []).length} songs`);
+  _teClose();
+  await loadData();
 }
 
 function _songArtistGo(song, e) {
