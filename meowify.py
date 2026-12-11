@@ -6849,7 +6849,8 @@ def api_song_edit_get(sid):
     with db() as c:
         sibs = _file_siblings(c, row[0], full)
     return jsonify({'full_duration': full, 'segments': segs, 'chapters': _load_chapters(row[4]),
-                    'siblings': sibs if len(sibs) > 1 else [], 'ffmpeg': bool(shutil.which('ffmpeg'))})
+                    'siblings': sibs if len(sibs) > 1 and any(s['id'] == sid for s in sibs) else [],
+                    'ffmpeg': bool(shutil.which('ffmpeg'))})
 
 @app.route('/api/songs/<sid>/chapters', methods=['PUT'])
 def api_song_chapters_put(sid):
@@ -7056,23 +7057,31 @@ def _split_transfer_stats(artist, title, parts):
     # history is removed afterwards so nothing counts twice
     with db() as c:
         row = _stats_fuzzy_match(c, artist, title)
-        if not row:
+        # this row gets deleted, so a merely similar title is not good enough
+        if not row or row['canonical_title'] != _canonical(title):
             return
-        ssid = row['id']
+        ssid, old_title = row['id'], row['canonical_title']
         evs = c.execute("SELECT timestamp, source, ms_played, skipped, reason_end, reason_start, shuffle, offline, shuffle_mode "
                         "FROM play_events WHERE song_stats_id=?", (ssid,)).fetchall()
+        # hide the old row so a chapter with the same title cant merge into it
+        c.execute("UPDATE song_stats SET canonical_title=? WHERE id=?", (f'~split~{ssid}', ssid))
     end_all = parts[-1]['b']
-    for ts, srcn, ms, sk, rend, rstart, sh, off, shm in evs:
-        heard = ms / 1000.0 if ms is not None else (0.0 if sk else end_all)
-        for p in parts:
-            got = min(heard, p['b']) - p['a']
-            if got <= 0:
-                break
-            if got >= min(30.0, 0.5 * (p['b'] - p['a'])):
-                done = heard >= p['b'] - 1.0
-                _stats_upsert(p['art'], p['ttl'], timestamp=ts, source=srcn or 'meowify', shuffle=sh, shuffle_mode=shm,
-                              offline=off, ms_played=int(got * 1000), skipped=False,
-                              reason_end='trackdone' if done else rend, reason_start=rstart)
+    try:
+        for ts, srcn, ms, sk, rend, rstart, sh, off, shm in evs:
+            heard = ms / 1000.0 if ms is not None else (0.0 if sk else end_all)
+            for p in parts:
+                got = min(heard, p['b']) - p['a']
+                if got <= 0:
+                    break
+                if got >= min(30.0, 0.5 * (p['b'] - p['a'])):
+                    done = heard >= p['b'] - 1.0
+                    _stats_upsert(p['art'], p['ttl'], timestamp=ts, source=srcn or 'meowify', shuffle=sh, shuffle_mode=shm,
+                                  offline=off, ms_played=int(got * 1000), skipped=False,
+                                  reason_end='trackdone' if done else rend, reason_start=rstart)
+    except Exception:
+        with db() as c:
+            c.execute("UPDATE song_stats SET canonical_title=? WHERE id=?", (old_title, ssid))
+        raise
     with db() as c:
         c.execute("DELETE FROM play_events WHERE song_stats_id=?", (ssid,))
         c.execute("DELETE FROM song_stats WHERE id=?", (ssid,))
@@ -7082,8 +7091,11 @@ def _file_siblings(c, fp, full):
     # songs that are virtual chapters of the same file, in file order
     out = []
     for r in c.execute("SELECT id, title, artist, segments, trim_start, trim_end FROM songs WHERE file_path=?", (fp,)).fetchall():
-        sg = _norm_segs(_song_segs(r[3], r[4], r[5]), full)
-        out.append({'id': r[0], 'title': r[1] or '', 'artist': r[2] or '', 'start': sg[0][0], 'end': sg[-1][1]})
+        raw = _song_segs(r[3], r[4], r[5])
+        if not raw:
+            continue  # a whole file song (the kept long one) is not a chapter
+        sg = _norm_segs(raw, full)
+        out.append({'id': r[0], 'title': r[1] or '', 'artist': r[2] or '', 'start': sg[0][0], 'end': sg[-1][1], 'segs': sg})
     out.sort(key=lambda x: x['start'])
     return out
 
@@ -7102,6 +7114,13 @@ def api_song_file_chapters(sid):
         return jsonify({'error': 'cannot read duration'}), 500
     with db() as c:
         sibs = {s['id']: s for s in _file_siblings(c, fp, full)}
+    if sid not in sibs:
+        return jsonify({'error': 'this song is not a chapter of its file'}), 409
+    # parts cut out between or after chapters stay cut out
+    kept = _clean_segs([r for s in sibs.values() for r in s['segs']], full)
+    gaps = [[x[1], y[0]] for x, y in zip(kept, kept[1:])]
+    if kept and kept[-1][1] < full - 0.005:
+        gaps.append([kept[-1][1], full])
     chs = []
     for ch in (data.get('chapters') or []):
         ch = ch or {}
@@ -7125,11 +7144,22 @@ def api_song_file_chapters(sid):
     with db() as c:
         for i, ch in enumerate(chs):
             b = chs[i + 1]['t'] if i + 1 < len(chs) else full
-            sj, ts, te = _seg_cols([[ch['t'], b]], full)
+            rngs, a = [], ch['t']
+            for x, y in gaps:
+                if y <= a or x >= b:
+                    continue
+                if x - a >= 0.005:
+                    rngs.append([a, x])
+                a = y
+            if b - a >= 0.005:
+                rngs.append([a, b])
+            rngs = rngs or [[ch['t'], b]]
+            dur = _segs_dur(rngs)
+            sj, ts, te = _seg_cols(rngs, full)
             ttl = ch['title'] or f'{row[2] or "chapter"} {i + 1}'
             if ch['id']:
                 c.execute("UPDATE songs SET title=?, track_num=?, duration=?, segments=?, trim_start=?, trim_end=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
-                          (ttl, i + 1, b - ch['t'], sj, ts, te, now, ch['id']))
+                          (ttl, i + 1, dur, sj, ts, te, now, ch['id']))
                 c.execute("UPDATE album_tracks SET title=?, track_num=? WHERE song_id=?", (ttl, i + 1, ch['id']))
             else:
                 ch['id'] = str(uuid.uuid4())
@@ -7137,7 +7167,7 @@ def api_song_file_chapters(sid):
                 c.execute("INSERT INTO songs (id,sync_id,title,artist,album,duration,file_path,cover_path,source,source_id,"
                           "added_at,modified_at,album_id,track_num,play_count,last_played,segments,trim_start,trim_end) "
                           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (ch['id'], sync_id, ttl, row[3], row[2], b - ch['t'], fp, row[4], 'local', None,
+                          (ch['id'], sync_id, ttl, row[3], row[2], dur, fp, row[4], 'local', None,
                            row[5] or now, now, row[1], i + 1, 0, None, sj, ts, te))
                 if row[1]:
                     c.execute("INSERT INTO album_tracks (id, album_id, song_id, title, artist, track_num) VALUES (?,?,?,?,?,?)",
@@ -39055,7 +39085,7 @@ function songCtx(e, sid, pid, ctx) {
 // cut mode plays the untouched file so removed parts stay audible, chapters mode plays the applied cut.
 const _audioVer = {};
 function _audioUrl(sid) {
-  if (S.se && S.se.sid === sid && S.se.mode !== 'chapters') return '/audio-src/' + sid; // cut + file modes edit on the source timeline
+  if (S.se && S.se.sid === sid && S.se.mode !== 'chapters') return '/audio-src/' + sid + (_audioVer[sid] ? '?v=' + _audioVer[sid] : ''); // cut + file modes edit on the source timeline
   return '/audio/' + sid + (_audioVer[sid] ? '?v=' + _audioVer[sid] : '');
 }
 function _seFmt(t) {
@@ -39191,7 +39221,7 @@ function _seEnd() {
     renderQueueSidebar();
     if (!S.cur) { updatePlayerUI(null); updatePlayBtn(); updateHighlights(); return; }
     const d = S.cur.duration || 0;
-    pos = d ? Math.min(pos, Math.max(0, d - 0.5)) : pos;
+    pos = Math.max(0, d ? Math.min(pos, d - 0.5) : pos);
     S.isPlaying = !!sn.playing;
     await playSong(S.cur, pos, !!sn.playing);
   });
