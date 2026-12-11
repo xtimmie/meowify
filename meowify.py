@@ -7199,6 +7199,7 @@ def api_song_file_chapters(sid):
     return jsonify({'ok': True, 'chapters': [{'id': ch['id'], 't': ch['t'], 'title': ch['title']} for ch in chs], 'removed': removed})
 
 
+def _song_peaks(fp):
     import hashlib
     from array import array
     st = os.stat(fp)
@@ -39305,6 +39306,7 @@ function _seEnd() {
 }
 
 
+function _seLoadPeaks() {
   const se = S.se;
   api('GET', `/api/songs/${se.sid}/peaks`).then(r => {
     if (S.se !== se || !r || r.error) return;
