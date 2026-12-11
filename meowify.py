@@ -5585,12 +5585,18 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                 or (is_video and not ytm_album)
                 or _JUNK_ALBUM_RE.match(album)):
             album = ''
+        # soundcloud set download: the set title is the album, set order is the track order
+        _sc_set = ytm_album if (ytm_album and ytm_album.get('source') == 'soundcloud') else None
+        if _sc_set and 'soundcloud' in _ie0 and (_sc_set.get('title') or '').strip():
+            album = _sc_set['title'].strip()[:200]
         # _pre_track_num comes from the Genius-matched album_tracks row when
         # available - that's the verified album-correct track order. YouTube's
         # own info.get('track_number') is unverified per-video metadata and can
         # be wrong or reflect a different tracklist context, so it must only be
         # used as a fallback, never override a known-good _pre_track_num.
         track_num = _pre_track_num or info.get('track_number') or 0
+        if _sc_set and album and ytm_track_num and not _pre_track_num:
+            track_num = ytm_track_num
         raw_title = meta.get('title') or info.get('title') or src_file.stem[:100]
 
         # ── artist resolution (priority: ytm structured list > flat tag > channel > title split)
@@ -5672,18 +5678,20 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
 
         # album from yt-dlp data only if genius didn't already set one
         album_id = pre_album_id
+        # set owner is the album artist, so tracks by different uploaders in one set land in one album
+        _alb_artist = (_sc_set.get('artist') or artist) if _sc_set else artist
         _album_is_new = False
         if album and not pre_album_id:
             with db() as c:
                 # try exact match first, then fuzzy on title+artist
                 _ex_alb = c.execute(
                     "SELECT id FROM albums WHERE LOWER(TRIM(title))=LOWER(TRIM(?)) AND (LOWER(TRIM(artist))=LOWER(TRIM(?)) OR artist IS NULL OR ''=?)",
-                    (album, artist, artist)).fetchone()
+                    (album, _alb_artist, _alb_artist)).fetchone()
                 if not _ex_alb:
                     _cands = c.execute("SELECT id, title, artist FROM albums WHERE LOWER(SUBSTR(title,1,4))=LOWER(SUBSTR(?,1,4))", (album,)).fetchall()
                     for _ca in _cands:
                         if _fuzzy(_album_canonical(_ca[1]), _album_canonical(album)) >= 0.92 and (
-                                not _ca[2] or not artist or _fuzzy((_ca[2] or '').lower(), artist.lower()) >= 0.85):
+                                not _ca[2] or not _alb_artist or _fuzzy((_ca[2] or '').lower(), _alb_artist.lower()) >= 0.85):
                             _ex_alb = _ca
                             break
                 if _ex_alb:
@@ -5693,7 +5701,7 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                     album_id = str(uuid.uuid4())
                     _album_is_new = True
                     c.execute("INSERT INTO albums (id,title,artist,cover_path,source,created_at) VALUES (?,?,?,?,?,?)",
-                        (album_id, album, artist, cov, 'youtube', int(time.time())))
+                        (album_id, album, _alb_artist, cov, 'youtube', int(time.time())))
                     _analysis_pool.submit(merge_duplicate_albums)
 
         # if the caller passed a full YTM tracklist, persist it now - also relink unmatched tracks after
@@ -9055,6 +9063,38 @@ def api_url_info():
     except Exception as _e:
         _log_library.warning('url-info err: %s', _e)
     return jsonify({'error': 'could not resolve url'}), 200
+
+_SC_SET_RE = re.compile(r'soundcloud\.com/[^/?#]+/sets/[^/?#]+', re.I)
+
+@app.route('/api/sc-set', methods=['GET'])
+def api_sc_set():
+    """soundcloud set -> title, owner, artwork and ordered tracklist, so each track downloads with album context"""
+    url = _canon_dl_url(request.args.get('url', ''))
+    if not _SC_SET_RE.search(url):
+        return jsonify({'error': 'not a soundcloud set url'}), 400
+    try:
+        r = _subrun(['yt-dlp', '-J', '--yes-playlist', '--no-warnings', '--', url],
+                    capture_output=True, text=True, timeout=180)
+        if r.returncode != 0 or not r.stdout.strip():
+            return jsonify({'error': 'could not resolve set'}), 200
+        d = json.loads(r.stdout)
+    except Exception as _e:
+        _log_library.warning('sc-set err: %s', _e)
+        return jsonify({'error': 'could not resolve set'}), 200
+    ents = [e for e in (d.get('entries') or []) if e]
+    tracks = []
+    for i, e in enumerate(ents):
+        u = _canon_dl_url(e.get('webpage_url') or e.get('original_url') or '')
+        if not u.startswith('http'):
+            continue
+        tracks.append({'title': (e.get('title') or '')[:200],
+                       'artist': e.get('artist') or e.get('uploader') or '',
+                       'duration': e.get('duration'), 'url': u, 'track_num': i + 1})
+    first = ents[0] if ents else {}
+    return jsonify({'title': d.get('title') or '',
+                    'artist': d.get('uploader') or first.get('uploader') or '',
+                    'thumbnail': d.get('thumbnail') or first.get('thumbnail') or '',
+                    'tracks': tracks})
 
 @app.route('/api/download', methods=['POST'])
 def api_dl():
@@ -37144,6 +37184,15 @@ let _searchTimer = null;
 let _searchReqId = 0;
 let _searchLoadingTimer = null;
 
+const _SC_SET_RE = /soundcloud\.com\/[^/?#]+\/sets\/[^/?#]+/i;
+function _isScSetUrl(u) { return _SC_SET_RE.test(u || ''); }
+// one download item per set track, all sharing the set as album context
+function _scSetItems(set) {
+  const ctx = {source: 'soundcloud', title: set.title, artist: set.artist, thumbnail: set.thumbnail, year: null,
+    tracks: (set.tracks || []).map(t => ({title: t.title, artist: t.artist, track_num: t.track_num, duration: t.duration}))};
+  return (set.tracks || []).filter(t => t.url).map(t => ({query: t.url, ytm_album: ctx, ytm_track_num: t.track_num, ytm_track_title: t.title}));
+}
+
 let _urlPreviewTimer = null;
 let _urlPreviewGen = 0;
 const _urlPreviewCache = new Map(); // url → {title, uploader, thumbnail, duration, _query, _video_id}
@@ -37177,6 +37226,22 @@ async function _resolveOneUrl(url) {
     };
     _urlPreviewCache.set(url, entry);
     return entry;
+  }
+  if (_isScSetUrl(url)) {
+    const sres = await api('GET', '/api/sc-set?url=' + encodeURIComponent(url));
+    if (!sres || sres.error || !sres.tracks?.length) return { _error: sres?.error || 'could not resolve set' };
+    const sentry = {
+      title:     sres.title || 'soundcloud set',
+      uploader:  [sres.artist, sres.tracks.length + ' tracks'].filter(Boolean).join(' \u00b7 '),
+      thumbnail: sres.thumbnail || '',
+      duration:  null,
+      _query:    url,
+      _video_id: '',
+      _spotify:  false,
+      _scSet:    sres,
+    };
+    _urlPreviewCache.set(url, sentry);
+    return sentry;
   }
   // yt-dlp resolve
   const res = await api('GET', '/api/url-info?url=' + encodeURIComponent(url));
@@ -37572,11 +37637,16 @@ async function startDl() {
   const cachedItems = [];
   const uncachedSpotify = [];
   const uncachedOther   = [];
+  const uncachedScSets  = [];
+  const scSetItems      = [];
 
   for (const url of urlLines) {
     if (_urlPreviewCache.has(url)) {
       const c = _urlPreviewCache.get(url);
-      if (!c._error && !c._imported) cachedItems.push({query: c._query, video_id: c._video_id || '', spotify_url: c._spotify_url || ''});
+      if (c._scSet) scSetItems.push(..._scSetItems(c._scSet));
+      else if (!c._error && !c._imported) cachedItems.push({query: c._query, video_id: c._video_id || '', spotify_url: c._spotify_url || ''});
+    } else if (_isScSetUrl(url)) {
+      uncachedScSets.push(url);
     } else if (url.includes('spotify.com')) {
       uncachedSpotify.push(url);
     } else {
@@ -37592,6 +37662,13 @@ async function startDl() {
 
   // uncached yt/other urls: pass url as query - _run_dl handles urls natively
   if (uncachedOther.length) await startBatchDl(uncachedOther.map(u => ({query: u})));
+
+  // soundcloud sets: expand to per-track downloads carrying the set as album
+  for (const u of uncachedScSets) {
+    const e = await _resolveOneUrl(u);
+    if (e && e._scSet) scSetItems.push(..._scSetItems(e._scSet));
+  }
+  if (scSetItems.length) await startBatchDl(scSetItems);
 }
 
 async function checkAndHandleDuplicate(newSid, existingSid, batchId) {
