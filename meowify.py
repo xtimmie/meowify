@@ -3741,6 +3741,12 @@ def _match_score(query, cand_title, cand_artist, q_title=None, q_artist=None, du
 
 _DUP_TITLE_MIN  = 0.88   # title similarity needed to call two songs duplicates
 _DUP_ARTIST_MIN = 0.80   # primary artist similarity needed on top of that
+# title a url download's placeholder row carries until the real title lands - a status string, never a dup candidate
+_DL_PLACEHOLDER_TITLE = 'downloading...'
+_DL_PLACEHOLDER_TITLE_RE = re.compile(r'\s*downloading\.\.\.\s*', re.I)
+
+def _is_dl_placeholder_title(t):
+    return bool(_DL_PLACEHOLDER_TITLE_RE.fullmatch(t or ''))
 _STATS_LIB_MATCH_MIN = 0.88  # min score to treat a song_stats row as "the same song" as a library row
 
 def _norm_artist(s):
@@ -4734,7 +4740,7 @@ def _ytm_enrich(sid, video_id=None, artists_override=None):
         row = c.execute("SELECT title, artist, album, file_path, source FROM songs WHERE id=?", (sid,)).fetchone()
     if not row: return
     # a download that is still running only has a placeholder row, its title is a status string and searching for it finds unrelated songs
-    if str(row[4] or '') == 'downloading' or re.fullmatch(r'\s*downloading\.\.\.\s*', row[0] or '', re.I):
+    if str(row[4] or '') == 'downloading' or _is_dl_placeholder_title(row[0]):
         _log_ytm.info('ytm_enrich: sid=%s is still a download placeholder, skipped', sid)
         return
     title     = _strip_brackets(row[0] or '')
@@ -5281,6 +5287,12 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
             pre_title  = clean_title(_qp[1].strip(), _qp[0].strip())
         elif not is_url and q:
             pre_title = q[:200]
+        elif ytm_album and ytm_track_title:
+            # url batch with an album tracklist (soundcloud set): the tracklist already knows title and artist,
+            # so the placeholder gets real names and the in-flight dup check below works like it does for text batches
+            pre_title = clean_title(ytm_track_title[:200])
+            pre_artist = next((t.get('artist') for t in (ytm_album.get('tracks') or [])
+                               if ytm_track_num and t.get('track_num') == ytm_track_num), None) or None
 
         _pre_source_id = _resolve_dl_source(q, video_id)
         pre_cover = None
@@ -5353,6 +5365,8 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                     and d['song_id'] != sid
                 ]
             for _cd in list(_db_cands) + _inflight_cands:
+                if _is_dl_placeholder_title(_cd[1]):
+                    continue
                 _ts = _fuzzy(pre_title, _cd[1] or '') if _same_markers(pre_title, _cd[1]) else 0.0
                 _as = _fuzzy(pre_artist or '', _cd[2] or '') if (pre_artist or _cd[2]) else 1.0
                 if _ts > _DUP_TITLE_MIN and _as > _DUP_ARTIST_MIN:
@@ -5372,7 +5386,7 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                 "source,source_id,added_at,modified_at,album_id,track_num,play_count,last_played,genius_id)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, sync_id,
-                 pre_title or (q[:100] if not is_url else 'downloading...'),
+                 pre_title or (q[:100] if not is_url else _DL_PLACEHOLDER_TITLE),
                  pre_artist, pre_album, None,
                  '', pre_cover, 'downloading', _pre_source_id,
                  _now, _now, pre_album_id, _pre_track_num, 0, None, pre_genius_id))
@@ -5957,6 +5971,8 @@ def _run_dl(did, q, fmt, quality, genius_track_id=None, video_id=None, is_batch=
                                 (sid,)
                             ).fetchall()
                         for _cd in _post_cands:
+                            if _is_dl_placeholder_title(_cd[1]):
+                                continue
                             _ts = _fuzzy(_cur_title, _cd[1] or '') if _same_markers(_cur_title, _cd[1]) else 0.0
                             _as = _fuzzy(_cur_artist or '', _cd[2] or '') if (_cur_artist or _cd[2]) else 1.0
                             if _ts > _DUP_TITLE_MIN and _as > _DUP_ARTIST_MIN:
@@ -9154,8 +9170,16 @@ def api_dl_video_confirm(did):
 @app.route('/api/download/<did>')
 def api_dl_status(did):
     _prune_dls()
-    with _dl_lock: d = _dls.get(did)
+    with _dl_lock:
+        d = dict(_dls[did]) if did in _dls else None
     if not d: return jsonify({'error':'not found'}), 404
+    if d.get('duplicate_sid') and d.get('song_id'):
+        # hold the dup flag back while the new row is still a placeholder - the modal compares titles,
+        # and a status string matches every other in-flight placeholder at 100%
+        with db() as c:
+            _r = c.execute("SELECT title FROM songs WHERE id=?", (d['song_id'],)).fetchone()
+        if _r and _is_dl_placeholder_title(_r[0]):
+            d['duplicate_sid'] = None
     return jsonify(d)
 
 @app.route('/api/import', methods=['POST'])
@@ -15606,7 +15630,7 @@ def api_sp_job_download(jid):
 def api_check_duplicate(sid):
     with db() as c:
         row = c.execute("SELECT title, artist FROM songs WHERE id=?", (sid,)).fetchone()
-    if not row or not row[0]: return jsonify({'duplicates': []})
+    if not row or not row[0] or _is_dl_placeholder_title(row[0]): return jsonify({'duplicates': []})
     title, artist = row[0], row[1]
     with db() as c:
         candidates = c.execute(
@@ -15615,12 +15639,22 @@ def api_check_duplicate(sid):
         ).fetchall()
     dupes = []
     for cand in candidates:
+        if _is_dl_placeholder_title(cand[1]):
+            continue
         t_sc = _fuzzy(title or '', cand[1] or '') if _same_markers(title, cand[1]) else 0.0
         a_sc = _fuzzy(artist or '', cand[2] or '') if (artist or cand[2]) else 1.0
         if t_sc > _DUP_TITLE_MIN and a_sc > _DUP_ARTIST_MIN:
             dupes.append({'id': cand[0], 'title': cand[1], 'artist': cand[2] or '',
                           'cover_path': cand[3], 'added_at': cand[4],
                           'score': round((t_sc + a_sc) / 2, 2)})
+    # the song the downloader flagged (exact source match) is always offered, even if titles drifted apart
+    _ex = request.args.get('existing') or ''
+    if _ex and _ex != sid and not any(d['id'] == _ex for d in dupes):
+        with db() as c:
+            _er = c.execute("SELECT id, title, artist, cover_path, added_at FROM songs WHERE id=?", (_ex,)).fetchone()
+        if _er:
+            dupes.append({'id': _er[0], 'title': _er[1], 'artist': _er[2] or '',
+                          'cover_path': _er[3], 'added_at': _er[4], 'score': 1.0})
     dupes.sort(key=lambda d: -d['score'])
     return jsonify({'duplicates': dupes[:3]})
 
@@ -37673,7 +37707,7 @@ async function startDl() {
 }
 
 async function checkAndHandleDuplicate(newSid, existingSid, batchId) {
-  const res = await api('GET', '/api/songs/' + newSid + '/check-duplicate');
+  const res = await api('GET', '/api/songs/' + newSid + '/check-duplicate' + (existingSid ? '?existing=' + encodeURIComponent(existingSid) : ''));
   if (!res || !res.duplicates || !res.duplicates.length) return;
   const dup = res.duplicates[0];
 
@@ -37684,7 +37718,8 @@ async function checkAndHandleDuplicate(newSid, existingSid, batchId) {
     return;
   }
 
-  const newSong = S.library.find(s => s.id === newSid) || await api('GET', '/api/songs/' + newSid);
+  // fresh row, not S.library - the library snapshot can still hold the placeholder title
+  const newSong = await api('GET', '/api/songs/' + newSid);
   if (!newSong || newSong.error) return;
   const covNew = newSong.cover_path ? `<img src="/cover/${newSong.id}" style="width:56px;height:56px;border-radius:var(--radius-sm);object-fit:cover">` : '<div style="width:56px;height:56px;border-radius:var(--radius-sm);background:var(--color-surface-container-high);display:flex;align-items:center;justify-content:center;font-size:24px">♪</div>';
   const covOld = dup.cover_path ? `<img src="/cover/${dup.id}" style="width:56px;height:56px;border-radius:var(--radius-sm);object-fit:cover">` : '<div style="width:56px;height:56px;border-radius:var(--radius-sm);background:var(--color-surface-container-high);display:flex;align-items:center;justify-content:center;font-size:24px">♪</div>';
