@@ -26464,9 +26464,36 @@ function _getColTpl(cols) {
 }
 
 const _libCollator = new Intl.Collator();
+const _LIB_TABS = [['songs', 'songs'], ['albums', 'albums'], ['artists', 'artists']];
+
+function _libTabsHtml() {
+  return `<div id="lib-tabs" style="margin-bottom:12px"><div class="tabs">` +
+    _LIB_TABS.map(([id, label]) => `<button class="tab${S.libTab === id ? ' active' : ''}" data-lib="${id}" onclick="_libTabPick('${id}')">${label}</button>`).join('') +
+    `</div></div>`;
+}
+
+// follows tab changes that didnt come from a click on the bar itself
+function _libTabsSync(tab) {
+  const btn = document.querySelector(`#lib-tabs .tab[data-lib="${tab}"]`);
+  if (!btn || btn.classList.contains('active')) return;
+  btn.parentElement.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === btn));
+  const ind = btn.parentElement.querySelector('.tab-indicator');
+  if (ind) { ind.style.left = btn.offsetLeft + 'px'; ind.style.width = btn.offsetWidth + 'px'; }
+}
+
+function _libTabPick(tab) {
+  if (S.libTab === tab) return;
+  S.libTab = tab;
+  NAV.libTab(tab);
+  renderLibrary();
+  document.getElementById('vc').scrollTop = 0;
+}
+
 function renderLibrary(){
   _barHeightCache = null; _barHeightCacheDirty = true;
   S.libSearch = S.globalSearch || S.libSearch || '';
+  const _beta = !!CFG.library_home;
+  if (!_beta && S.libTab === 'home') S.libTab = 'songs';
   const vc=document.getElementById('vc');
   const _sortFields=[['added_at','Date'],['title','Title'],['artist','Artist'],['play_count','Plays'],['duration','Duration']];
   const _curSortLabel = (_sortFields.find(([f])=>f===S.libSort)||_sortFields[0])[1];
@@ -26481,16 +26508,21 @@ function renderLibrary(){
   const tab = S.libTab === 'home' && S.libSearch.trim() ? 'songs' : S.libTab;
   if (S.view === 'library') document.getElementById('vtitle').textContent = { songs: 'all songs', albums: 'albums', artists: 'artists' }[S.libTab] || 'library';
   const _existingSubnav = document.getElementById('lib-subnav');
-  if (!_existingSubnav || _existingSubnav.dataset.tab !== tab) {
+  if (!_existingSubnav || _existingSubnav.dataset.tab !== tab || _beta === !!document.getElementById('lib-tabs')) {
     if (S._vlist) { S._vlist.destroy(); S._vlist = null; }
     S._lastLibIds = ''; S._lastAlbumIds = '';
     if (S.selectMode && tab !== 'songs') _setSelectMode(false);
     _hmEditing = false;
-    vc.innerHTML = `<div class="subnav" id="lib-subnav" data-tab="${tab}"${_sortBtn ? '' : ' style="display:none"'}>${_sortBtn}</div><div id="lib-content"></div>`;
+    const _html = `<div class="subnav" id="lib-subnav" data-tab="${tab}"${_sortBtn ? '' : ' style="display:none"'}>${_sortBtn}</div><div id="lib-content"></div>`;
+    // keep the tab bar in the dom so its indicator can slide
+    const _bar = !_beta && document.getElementById('lib-tabs');
+    if (_bar) { while (_bar.nextSibling) _bar.nextSibling.remove(); _bar.insertAdjacentHTML('afterend', _html); }
+    else vc.innerHTML = (_beta ? '' : _libTabsHtml()) + _html;
   } else {
     const lbl = document.getElementById('lib-sort-label');
     if (lbl) lbl.textContent = `${_curSortLabel} ${_curDirSymbol}`;
   }
+  if (!_beta) _libTabsSync(tab);
   const _lc = document.getElementById('lib-content');
   if (tab === 'home') { renderLibHome(_lc); return; }
   if (tab === 'artists') { renderLibArtists(_lc); return; }
@@ -36018,6 +36050,10 @@ const NAV = (() => {
   }
 
   function tab(id, o = {}) {
+    // library pressed again while on albums / artists goes to songs first
+    if (id === 'library' && id === active && !CFG.library_home && S.view === 'library' && (S.libTab === 'albums' || S.libTab === 'artists')) {
+      return _libTabPick('songs');
+    }
     const st = stack(id);
     if (id === active) {
       if (st.idx === 0) return show(st.entries[0], null);
@@ -45130,6 +45166,7 @@ function renderSettings() {
       </div>` : ''}
 
       ${_sectionMatch('appearance') ? section('appearance', `
+        ${row('library home (beta)', 'unfinished home page as the library start screen. off = all songs with tabs for albums and artists', toggle('library_home', CFG.library_home, "S.libTab=CFG.library_home?'home':'songs';NAV.libTab(S.libTab);if(S.view==='library')renderLibrary()"))}
         ${subRow('navigation', 'navigation', 'back button, page transitions, tab history and history depth', () => NAV.settingsHtml(row, toggle))}
         ${subRow('theme', 'theme & font', 'hue, saturation, brightness, cover art colors and font', () => `
         ${row('theme', 'hue · saturation · brightness', `
