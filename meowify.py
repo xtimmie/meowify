@@ -45305,7 +45305,7 @@ function renderSettings() {
 
       ${_sectionMatch('debug') ? section('debug', `
         ${_updSrcRows(row)}
-        ${row('motionui location', 'folder containing motionui.js, theme.css and components.css, applies instantly by reloading the page, empty = automatic lookup', `<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><div style="display:flex;gap:8px;align-items:center"><input class="input" id="mu-path-in" type="text" autocomplete="off" value="${(CFG.motionui_path_override || '').replace(/"/g, '&quot;')}" placeholder="automatic" style="width:260px;padding:10px 14px"><button class="btn btn-out mu-ripple" onclick="_muPathApply(false)">apply</button><button class="btn btn-out mu-ripple" onclick="_muPathApply(true)">reset</button></div><div id="mu-path-cur" style="font:var(--type-label-small);color:var(--color-on-surface-variant);word-break:break-all;text-align:right"></div><div id="mu-path-msg" style="font:var(--type-label-small);color:var(--color-error);text-align:right"></div></div>`)}
+        ${row('motionui location', 'folder containing motionui.js, theme.css and components.css, applies instantly by reloading the page, empty = automatic lookup', `<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:calc(100vw - 72px)"><div style="display:flex;gap:8px;align-items:center"><input class="input" id="mu-path-in" type="text" autocomplete="off" value="${(CFG.motionui_path_override || '').replace(/"/g, '&quot;')}" placeholder="automatic" style="width:min(260px,40vw);min-width:0;padding:10px 14px"><button class="btn btn-out mu-ripple" onclick="_muPathApply(false)">apply</button><button class="btn btn-out mu-ripple" onclick="_muPathApply(true)">reset</button></div><div id="mu-path-cur" style="font:var(--type-label-small);color:var(--color-on-surface-variant);word-break:break-all;text-align:right"></div><div id="mu-path-msg" style="font:var(--type-label-small);color:var(--color-error);text-align:right"></div></div>`)}
       `) : ''}
     </div>`;
   if (_sq && !_SUBS.active && !/class="set-(row|nav|blur)[ "]/.test(_setHtml)) _setHtml = _setHtml.replace(/<\/div>\s*$/, '<div class="empty" style="padding:32px 0"><div class="ei">' + MEOW_ICONS.search + '</div><p>nothing matches "' + esc(_sq) + '"</p></div></div>');
@@ -45344,7 +45344,7 @@ const SET_SECTIONS = [
 
 SET_SECTIONS.push({ id: 'updates', label: 'updates', icon: '<polyline stroke="currentColor" stroke-width="2.5" fill="none" points="23 4 23 10 17 10"/><path stroke="currentColor" stroke-width="2.5" fill="none" d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>' });
 
-SET_SECTIONS.push({ id: 'debug', label: 'debug', show: () => !isMobile(), icon: '<path stroke="currentColor" stroke-width="2.5" fill="none" d="M8 6l-5 6 5 6M16 6l5 6-5 6"/>' });
+SET_SECTIONS.push({ id: 'debug', label: 'debug', icon: '<path stroke="currentColor" stroke-width="2.5" fill="none" d="M8 6l-5 6 5 6M16 6l5 6-5 6"/>' });
 
 SET_SECTIONS.push({ id: '_stats', label: 'stats', go: "setView('stats')", show: () => isMobile(), icon: '<rect fill="currentColor" x="2" y="9" width="6" height="12" rx="1"/><rect fill="currentColor" x="10" y="13" width="5" height="8" rx="1"/><rect fill="currentColor" x="17" y="5" width="5" height="16" rx="1"/>' });
 
