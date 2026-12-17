@@ -2632,6 +2632,8 @@ def _genius_scrape_lyrics(song, out=None):
         candidates.append('https://genius.com/' + slug)
     if genius_id:
         candidates.append(f'https://genius.com/songs/{genius_id}')
+    if song.get('genius_url'):
+        candidates = [song['genius_url']]
 
     if not candidates:
         _log_genius.info(f'genius lyrics: no candidates for artist={song.get("artist")!r} title={song.get("title")!r} genius_id={song.get("genius_id")!r}')
@@ -2640,7 +2642,7 @@ def _genius_scrape_lyrics(song, out=None):
     headers_base = {
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
-        'Accept-Encoding': 'identity',
+        'Accept-Encoding': 'gzip',
         'Connection': 'keep-alive',
         'Upgrade-Insecure-Requests': '1',
         'Sec-Fetch-Dest': 'document',
@@ -2653,15 +2655,14 @@ def _genius_scrape_lyrics(song, out=None):
     def _fetch_url(url, attempt=0):
         # random pre-request delay: base 0.8-2.5s, grows with attempt
         time.sleep(random.uniform(0.8 + attempt * 1.2, 2.5 + attempt * 2.0))
-        ua = _UA_POOL[random.randint(0, len(_UA_POOL) - 1)]
-        headers = {**headers_base, 'User-Agent': ua}
-        # vary referer to look more organic
-        if random.random() > 0.5:
-            headers['Referer'] = 'https://www.google.com/'
+        headers = {**headers_base, 'User-Agent': _UA_POOL[0]}
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=14) as r:
                 raw = r.read()
+                if r.headers.get('Content-Encoding') == 'gzip':
+                    import gzip
+                    raw = gzip.decompress(raw)
             return raw.decode('utf-8', errors='replace')
         except urllib.error.HTTPError as e:
             if e.code == 404:
@@ -2778,7 +2779,7 @@ def _genius_scrape_lyrics(song, out=None):
             return None, 'instrumental'
         return None, 'parse_failed'
 
-    RETRIES = 3
+    RETRIES = 1 if song.get('quiet') else 3
     last_error = 'no candidates'
     for url in candidates:
         for attempt in range(RETRIES):
@@ -3054,6 +3055,8 @@ def _gl_save(sid, res):
             steps = _lyrics_retry_steps()
             wait = 3600 if limited else steps[min(max(tries, 1) - 1, len(steps) - 1)] * 86400
             row = ('none', None, fail, now, tries, int(now + wait))
+        if st == 'ok' and prev and prev[0] == 'ok' and prev[1] == data:
+            return
         c.execute("INSERT INTO lyrics_genius (song_id,status,data,fail,fetched_at,tries,next_try) VALUES (?,?,?,?,?,?,?)"
                   " ON CONFLICT(song_id) DO UPDATE SET status=excluded.status, data=excluded.data, fail=excluded.fail,"
                   " fetched_at=excluded.fetched_at, tries=excluded.tries, next_try=excluded.next_try", (sid,) + row)
@@ -3068,10 +3071,10 @@ def _lyrics_genius_pass(song):
 
 def _genius_refresh_meta(sid):
     token = CFG.get('genius_token', '')
-    if not token or not CFG.get('auto_genius', True):
+    if not token:
         return
     with db() as c:
-        gr = c.execute("SELECT genius_id, confidence, confirmed, opts FROM song_genius WHERE song_id=?", (sid,)).fetchone()
+        gr = c.execute("SELECT genius_id, confidence, confirmed, opts, data FROM song_genius WHERE song_id=?", (sid,)).fetchone()
     if not gr or not gr[0]:
         return
     sd = _genius_get(f'/songs/{gr[0]}', token).get('song')
@@ -3081,8 +3084,148 @@ def _genius_refresh_meta(sid):
         _o = json.loads(gr[3] or '{}')
     except Exception:
         _o = {}
+    try:
+        old = json.loads(gr[4] or '{}')
+    except Exception:
+        old = {}
+    new = {k: sd[k] for k in _GENIUS_KEEP if k in sd}
+    if new == old:
+        return
+    def _heavy(d):
+        return ((d.get('album') or {}).get('id'), d.get('song_art_image_url'), d.get('media'))
+    if _heavy(new) != _heavy(old) and not _o.get('no_album') and _genius_trusted({'confidence': gr[1], 'confirmed': gr[2]}):
+        _genius_write(sid, sd, token, skip_title=bool(_o.get('skip_title')), confidence=gr[1], confirmed=bool(gr[2]))
+        return
     _store_song_genius(sid, sd, gr[1], bool(gr[2]), bool(_o.get('skip_title')), bool(_o.get('no_album')))
     resolve_song(sid, sync_artists=False)
+
+# ── genius daily sync ──────────────────────────────────────────────────────────
+_GS_AGE = 86400
+_gs_lock = threading.Lock()
+_gs_wake = threading.Event()
+_gs_prio = []
+_gs_state = {'thread': None, 'until': 0.0, 'strikes': 0}
+
+def _genius_sync_block():
+    with _gs_lock:
+        now = time.time()
+        if now < _gs_state['until']:
+            return
+        _gs_state['strikes'] += 1
+        wait = min(3600 * 2 ** (_gs_state['strikes'] - 1), 86400)
+        _gs_state['until'] = now + wait
+    _log_genius.warning('genius sync: rate limited, pausing %ss', wait)
+
+def _gs_due(prio=None):
+    """first due linked song out of prio, or the stalest one when prio is None. returns (sid, linked_count)"""
+    linked = ("SELECT song_id FROM song_genius WHERE genius_id!='' AND (confirmed=1 OR confidence IS NULL OR confidence>=?)"
+              " UNION SELECT song_id FROM lyrics_genius WHERE status='ok'")
+    with db() as c:
+        rows = c.execute(
+            f"SELECT l.song_id, COALESCE(g.synced_at,0) FROM ({linked}) l JOIN songs s ON s.id=l.song_id"
+            " LEFT JOIN genius_sync g ON g.key=l.song_id ORDER BY 2", (_GENIUS_APPLY_MIN,)).fetchall()
+    due = [r[0] for r in rows if time.time() - r[1] >= _GS_AGE]
+    if prio is not None:
+        ds = set(due)
+        due = [s for s in prio if s in ds]
+    return (due[0] if due else None), len(rows)
+
+def _gs_mark(key):
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO genius_sync (key, synced_at) VALUES (?,?)", (key, int(time.time())))
+
+def _gs_song(sid):
+    with _lyrics_lock:
+        if sid in _lyrics_bg_set or sid in _lyrics_prefetch_set:
+            return
+        _lyrics_bg_set.add(sid)
+    try:
+        with db() as c:
+            s = c.execute("SELECT id, title, artist, duration, source, genius_id FROM songs WHERE id=?", (sid,)).fetchone()
+            sg = c.execute("SELECT genius_id, data FROM song_genius WHERE song_id=?", (sid,)).fetchone()
+            lg = c.execute("SELECT data FROM lyrics_genius WHERE song_id=? AND status='ok'", (sid,)).fetchone()
+        if not s:
+            return
+        song = dict(s)
+        song['quiet'] = True
+        url = gsid = None
+        if sg and sg[0]:
+            gsid = sg[0]
+            url = json.loads(sg[1] or '{}').get('url')
+        elif lg and lg[0]:
+            gsid = json.loads(lg[0]).get('gsid')
+        if gsid:
+            song['genius_id'] = gsid
+            song['genius_url'] = url or f'https://genius.com/songs/{gsid}'
+        if not _lyrics_mark(sid):
+            res = _lyrics_genius_job(song, 'sync')
+            if res.get('fail') == 'rate_limited':
+                _genius_sync_block()
+                return
+        _genius_refresh_meta(sid)
+        _gs_album(sid)
+        if time.time() < _gs_state['until']:
+            return
+        _gs_state['strikes'] = 0
+        _gs_mark(sid)
+    except Exception as e:
+        _log_genius.warning('genius sync err %s: %s', sid, e)
+        _gs_mark(sid)
+    finally:
+        with _lyrics_lock:
+            _lyrics_bg_set.discard(sid)
+
+def _gs_album(sid):
+    token = CFG.get('genius_token', '')
+    if not token:
+        return
+    with db() as c:
+        r = c.execute("SELECT a.id, a.genius_id FROM songs s JOIN albums a ON a.id=s.album_id WHERE s.id=?", (sid,)).fetchone()
+        if not r or not r[1]:
+            return
+        last = c.execute("SELECT synced_at FROM genius_sync WHERE key=?", ('alb:' + str(r[1]),)).fetchone()
+    if last and time.time() - last[0] < _GS_AGE:
+        return
+    _genius_album_tracks(r[0], r[1], token)
+    _gs_mark('alb:' + str(r[1]))
+
+def _gs_worker():
+    import random
+    next_trickle = time.time() + 60
+    while True:
+        _gs_wake.wait(timeout=15)
+        _gs_wake.clear()
+        try:
+            while _cfg_on('lyrics_auto_refresh') and time.time() >= _gs_state['until']:
+                with _gs_lock:
+                    prio = list(_gs_prio)
+                sid = _gs_due(prio)[0] if prio else None
+                if sid:
+                    _gs_song(sid)
+                    time.sleep(random.uniform(8, 15))
+                    continue
+                if IS_ANDROID or time.time() < next_trickle:
+                    break
+                sid, total = _gs_due()
+                if sid:
+                    _gs_song(sid)
+                gap = min(90, max(30, 80000 / max(total, 1)))
+                next_trickle = time.time() + gap * random.uniform(0.75, 1.25)
+                break
+        except Exception as e:
+            _log_genius.warning('genius sync worker err: %s', e)
+            time.sleep(60)
+
+def _genius_sync_queue(ids):
+    with _gs_lock:
+        if ids:
+            _gs_prio[:] = ids
+        if _gs_state['thread'] is None:
+            with db() as c:
+                c.execute("CREATE TABLE IF NOT EXISTS genius_sync (key TEXT PRIMARY KEY, synced_at INTEGER)")
+            _gs_state['thread'] = threading.Thread(target=_gs_worker, daemon=True, name='genius-sync')
+            _gs_state['thread'].start()
+    _gs_wake.set()
 
 def _lrclib_fetch(artist, title, duration, is_video=False):
     import urllib.request, urllib.parse
@@ -3198,13 +3341,7 @@ def _lyrics_due(sid):
         last = (m[3] if m else 0) or 0
         return 'retry' if _cfg_on('lyrics_auto_retry') and now - last >= _lyrics_retry_steps()[0] * 86400 else None
     if gst == 'ok':
-        if not _cfg_on('lyrics_auto_refresh') or (g[2] or 0) > now:
-            return None
-        try:
-            days = max(0.1, float(CFG.get('lyrics_refresh_days', 3)))
-        except (TypeError, ValueError):
-            days = 3.0
-        return 'refresh' if now - (g[1] or 0) >= days * 86400 else None
+        return None
     if gst == 'none' and _cfg_on('lyrics_auto_retry') and now >= (g[2] or 0):
         return 'retry'
     return None
@@ -3224,11 +3361,12 @@ def _lyrics_genius_job(song, mode):
         with db() as c:
             m = c.execute("SELECT source FROM lyrics WHERE song_id=?", (sid,)).fetchone()
             if m and (m[0] or '').lower() == 'genius':
-                c.execute("UPDATE lyrics SET plain=?, fetched_at=? WHERE song_id=?", (res['plain'], int(time.time()), sid))
+                c.execute("UPDATE lyrics SET plain=?, fetched_at=? WHERE song_id=? AND plain IS NOT ?", (res['plain'], int(time.time()), sid, res['plain']))
     with _lyrics_lock:
         _lyrics_cache.pop(sid, None)
     if mode == 'refresh':
         _genius_refresh_meta(sid)
+    return res
 
 def _lyrics_bg_job(sid, mode):
     try:
@@ -3642,6 +3780,8 @@ def _genius_get(path, token):
             return json.loads(r.read()).get('response', {})
     except Exception as e:
         _log_genius.warning('genius api err: %s %s', path, e)
+        if getattr(e, 'code', None) == 429:
+            _genius_sync_block()
         return {}
 
 def _fuzzy(a, b):
@@ -4475,26 +4615,7 @@ def _genius_write(sid, song_data, token, skip_title=False, album_id_hint=None, c
                     _merge_later = True  # merged at the end, not in parallel with this write
         # album tracks
         if token:
-            tracks_resp = _genius_get(f'/albums/{g_album_id}/tracks?per_page=50', token)
-            with db() as c:
-                for t in tracks_resp.get('tracks', []):
-                    ts = t.get('song') or {}
-                    t_gid = str(ts.get('id', ''))
-                    if not t_gid: continue
-                    t_num = t.get('number', 0)
-                    t_data = json.dumps(ts)
-                    t_title = ts.get('title', '')
-                    t_artist = (ts.get('primary_artist') or {}).get('name', '')
-                    owned = c.execute("SELECT id FROM songs WHERE genius_id=?", (t_gid,)).fetchone()
-                    ex_t = c.execute("""SELECT id FROM album_tracks WHERE album_id=? AND
-                        (genius_song_id=? OR (genius_song_id IS NULL AND track_num=?))""",
-                        (album_id, t_gid, t_num)).fetchone()
-                    if ex_t:
-                        c.execute("UPDATE album_tracks SET track_num=?, genius_data=?, title=?, artist=?, song_id=COALESCE(?,song_id) WHERE id=?",
-                            (t_num, t_data, t_title, t_artist, owned[0] if owned else None, ex_t[0]))
-                    else:
-                        c.execute("INSERT INTO album_tracks (id,album_id,song_id,genius_song_id,title,artist,track_num,genius_data) VALUES (?,?,?,?,?,?,?,?)",
-                            (str(uuid.uuid4()), album_id, owned[0] if owned else None, t_gid, t_title, t_artist, t_num, t_data))
+            _genius_album_tracks(album_id, g_album_id, token)
 
     # release_date from release_date_components
     g_release_date = None
@@ -4632,6 +4753,28 @@ def _genius_write(sid, song_data, token, skip_title=False, album_id_hint=None, c
         if _wr: write_meta(file_path, _wr[0] or '', _wr[1] or '', _wr[2] or '', tn or 0)
     if _merge_later:
         _analysis_pool.submit(merge_duplicate_albums)
+
+def _genius_album_tracks(album_id, g_album_id, token):
+    tracks_resp = _genius_get(f'/albums/{g_album_id}/tracks?per_page=50', token)
+    with db() as c:
+        for t in tracks_resp.get('tracks', []):
+            ts = t.get('song') or {}
+            t_gid = str(ts.get('id', ''))
+            if not t_gid: continue
+            t_num = t.get('number', 0)
+            t_data = json.dumps(ts)
+            t_title = ts.get('title', '')
+            t_artist = (ts.get('primary_artist') or {}).get('name', '')
+            owned = c.execute("SELECT id FROM songs WHERE genius_id=?", (t_gid,)).fetchone()
+            ex_t = c.execute("""SELECT id FROM album_tracks WHERE album_id=? AND
+                (genius_song_id=? OR (genius_song_id IS NULL AND track_num=?))""",
+                (album_id, t_gid, t_num)).fetchone()
+            if ex_t:
+                c.execute("UPDATE album_tracks SET track_num=?, genius_data=?, title=?, artist=?, song_id=COALESCE(?,song_id) WHERE id=?",
+                    (t_num, t_data, t_title, t_artist, owned[0] if owned else None, ex_t[0]))
+            else:
+                c.execute("INSERT INTO album_tracks (id,album_id,song_id,genius_song_id,title,artist,track_num,genius_data) VALUES (?,?,?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), album_id, owned[0] if owned else None, t_gid, t_title, t_artist, t_num, t_data))
 
 def _genius_enrich(sid, token, genius_song_id=None, skip_title=False, _cached_song_data=None, _confidence=None, confirmed=False):
     """Enrich a song in DB with genius metadata. Entry point for auto-enrichment."""
@@ -15954,6 +16097,12 @@ def api_genius_search_route(sid):
         _log_library.warning('genius alias search err: %s', e)
     return jsonify({'hits': merged[:14]})
 
+@app.route('/api/genius/sync/queue', methods=['POST'])
+def api_genius_sync_queue():
+    ids = (request.get_json(silent=True) or {}).get('ids') or []
+    _genius_sync_queue([str(i) for i in ids[:8]])
+    return jsonify({'ok': True})
+
 @app.route('/api/songs/<sid>/lyrics', methods=['GET'])
 def api_get_lyrics(sid):
     mk = _lyrics_mark(sid)
@@ -23790,8 +23939,22 @@ function getNextSong() {
 
 function getNextId() { if (S.lyrEdit || S.se) return null; const _n = getNextSong(); return (_n && !_n._gone) ? _n.id : null; }
 
+function geniusSyncQueue(song) {
+  const ids = [];
+  if (song) {
+    const next = getNextSong();
+    for (const s of [song, next, ...S.queue.slice(S.qi + 1, S.qi + 6)]) {
+      if (s && !s._gone && !ids.includes(s.id)) ids.push(s.id);
+    }
+  }
+  fetch('/api/genius/sync/queue', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids})})
+    .catch(e => console.debug('[prefetch] genius sync queue failed', e));
+}
+setTimeout(() => geniusSyncQueue(null), 30000);
+
 function prefetchLyricsForSong(song) {
   if (!song) return;
+  geniusSyncQueue(song);
   fetch('/api/songs/' + song.id + '/lyrics').catch(e => console.debug('[prefetch] lyrics fetch failed', song.id, e));
   // also prefetch next
   const next = getNextSong();
@@ -44917,11 +45080,7 @@ function renderSettings() {
         ${row('lyrics speed', 'how fast the line animations and autoscroll move, same bounce at any speed', _lyrSlider('lyrics_speed', 100, 40, 250, '%'))}
         ${row('break resistance', 'how hard you have to scroll to unsync from the current line', _lyrSlider('lyrics_break', 110, 50, 260, 'px'))}
         ${row('auto resync', 'seconds without scrolling before it jumps back to the current line, 0 is off', _lyrSlider('lyrics_auto', 8, 0, 15, 's', true))}
-        ${row('lyrics auto refresh', 'refetch genius lyrics and credits in the background when a song is played or queued next', toggle('lyrics_auto_refresh', CFG.lyrics_auto_refresh !== false))}
-        ${row('refresh every', 'days between refreshes', `
-          <input class="input" type="number" min="1" step="1" value="${CFG.lyrics_refresh_days ?? 3}" style="width:90px;text-align:right;padding:8px 6px"
-            onchange="saveSetting('lyrics_refresh_days',Math.max(1,parseInt(this.value)||3))">
-        `)}
+        ${row('genius daily sync', 'refresh lyrics and metadata of genius linked songs once a day, queue first', toggle('lyrics_auto_refresh', CFG.lyrics_auto_refresh !== false))}
         ${row('retry missing lyrics', 'songs with no lyrics found are searched again in the background', toggle('lyrics_auto_retry', CFG.lyrics_auto_retry !== false))}
         ${row('retry schedule', 'days between attempts, the last value repeats', `
           <input class="input" type="text" value="${esc(CFG.lyrics_retry_steps ?? '1,3,7,14')}" style="width:130px;text-align:right;padding:8px 6px"
