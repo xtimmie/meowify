@@ -11960,6 +11960,7 @@ _live = {
     'up_qh': None, 'qh_cur': None, 'qsrc_cur': None,
     'docs': {}, 'rev': {}, 'qcache': {},
     'maps': None, 'maps_t': 0.0, 'started': False,
+    'ep': 0, 'cur': None, 'seen_rev': None, 'force': False,
 }
 
 def _live_enabled():
@@ -12073,98 +12074,95 @@ def _live_doc_out(doc):
     d['ch'] = _live_from_short(d['ch']) if isinstance(d.get('ch'), list) else None
     return d
 
-def _live_eff_ts(doc, sm):
-    # ordering key: dropbox server time first (one clock for every device, 1s resolution), the senders own event time only
-    # breaks ties inside the same second. comparing raw device clocks let the device with the faster clock win every
-    # conflict and silently dropped the other ones events for as long as the skew lasted
-    try:
-        ts = int(doc.get('ts') or 0)
-    except Exception:
-        ts = 0
-    sm = int(sm or 0)
-    if not sm:
-        return (int(ts // 1000), ts)
-    return (sm // 1000, ts)
+# one shared state file, only ever overwritten against the revision that was read, so a stale device cant clobber it
+_LIVE_SESSION = _LIVE_DIR + '/session.json'
+_LIVE_STALE = 15  # seconds after which an unsent claim or remote command counts as old
 
-def _live_fetch_queue(dbx, qsrc, qh):
+def _live_read(dbx):
+    """(doc, rev, server ms), or (None, None, 0) when there is no session yet"""
+    try:
+        md, resp = dbx.files_download(_LIVE_SESSION)
+    except Exception as e:
+        if 'not_found' in str(e).lower():
+            return None, None, 0
+        raise
+    doc = json.loads(resp.content.decode('utf-8'))
+    return (doc if isinstance(doc, dict) else None), md.rev, calendar.timegm(md.server_modified.timetuple()) * 1000
+
+def _live_fetch_queue(dbx, qh):
     p = _live['qcache'].get(qh)
     if p is not None:
         return p
-    _md, resp = dbx.files_download(f'{_LIVE_DIR}/{qsrc}.q')
+    _md, resp = dbx.files_download(f'{_LIVE_DIR}/q/{qh}.q')
     p = json.loads(resp.content.decode('utf-8'))
     if not isinstance(p, dict) or _live_qhash(p) != qh:
-        return None  # the file already moved on, a newer doc is on its way
+        return None
     _live['qcache'] = {qh: p}
     return p
 
 def _live_deliver(dbx):
-    """newest peer doc wins, but only if its newer than our last local event and nothing local is still in flight"""
+    """hand the session to the frontend, unless something local is still waiting to be committed"""
+    me = _dbx_get_device_id()
     with _live_cv:
-        best = None
-        for dev, (doc, sm) in _live['docs'].items():
-            te = _live_eff_ts(doc, sm)
-            if best is None or te > best[0]:
-                best = (te, dev, doc, sm)
-        if best is None:
+        if _live['cur'] is None or _live['busy'] or _live['out'] is not None:
             return
-        te, dev, doc, sm = best
-        if (te <= _live['my_ts'] and not (_live['first'] and doc.get('pl'))) or te <= _live['seen_ts']:
-            return
-        if _live['busy'] or _live['out'] is not None:
-            return
-    qh, qsrc = doc.get('qh'), doc.get('qsrc')
+        doc, rev, sm = _live['cur']
+        force, first = _live['force'], _live['first']
+        if not force:
+            if rev == _live['seen_rev']:
+                return
+            if doc.get('by') == me and not first:
+                return
+            if first and not doc.get('pl') and sm // 1000 <= _live['my_ts'][0]:
+                _live['first'] = False
+                _live['seen_rev'] = rev
+                _live['ep'] = int(doc.get('ep') or 0)
+                return
+    qh = doc.get('qh')
     payload = None
-    if qh and qsrc:
+    if qh:
         try:
-            payload = _live_fetch_queue(dbx, qsrc, qh)
+            payload = _live_fetch_queue(dbx, qh)
         except Exception as ex:
             _log_dbx.debug(f'[live] queue fetch failed: {ex}')
-            _live['again'] = True  # watcher retries shortly, the doc is already marked as seen in the rev map
+            _live['again'] = True
             return
         if payload is None:
             return
     packet = {
-        'dev': dev, 'sm': sm, 'te': te, 'qh': qh,
+        'sm': sm, 'qh': qh, 'ep': int(doc.get('ep') or 0), 'force': force,
         'doc': _live_doc_out(doc),
         'queue': _live_queue_out(payload) if payload is not None else None,
     }
     with _live_cv:
-        if (te <= _live['my_ts'] and not (_live['first'] and doc.get('pl'))) or _live['busy'] or _live['out'] is not None:
+        if _live['busy'] or _live['out'] is not None:
             return
         _live['peer'] = packet
-        _live['seen_ts'] = te
+        _live['seen_rev'] = rev
+        _live['force'] = False
+        _live['first'] = False
         _live['seq'] += 1
         if qh:
             _live['qh_cur'] = qh
-            _live['qsrc_cur'] = qsrc
         _live_cv.notify_all()
 
 def _live_ingest(dbx, ents):
-    me = _dbx_get_device_id().lower()
-    got = False
     for e in ents:
         h = getattr(e, 'content_hash', None)
         pl = getattr(e, 'path_lower', '') or ''
-        if not h or not pl.endswith('.json'):
-            continue
-        dev = pl.rsplit('/', 1)[-1][:-5]
-        if dev == me or _live['rev'].get(pl) == h:
+        if not h or pl != _LIVE_SESSION or _live['rev'].get(pl) == h:
             continue
         try:
-            _md, resp = dbx.files_download(pl)
-            doc = json.loads(resp.content.decode('utf-8'))
+            doc, rev, sm = _live_read(dbx)
         except Exception as ex:
-            _log_dbx.debug(f'[live] doc fetch failed {pl}: {ex}')
-            _live['relist'] = True  # the cursor moves past this entry, so list the folder again
+            _log_dbx.debug(f'[live] session fetch failed: {ex}')
+            _live['relist'] = True
             continue
-        if not isinstance(doc, dict):
+        if doc is None:
             continue
-        sm = calendar.timegm(e.server_modified.timetuple()) * 1000
         with _live_cv:
             _live['rev'][pl] = h
-            _live['docs'][dev] = (doc, sm)
-        got = True
-    if got:
+            _live['cur'] = (doc, rev, sm)
         try:
             _live_deliver(dbx)
         except Exception as ex:
@@ -12238,6 +12236,50 @@ def _live_watcher():
             _log_dbx.debug(f'[live] watch: {e}')
             time.sleep(3)
 
+def _live_commit(dbx, out, oq):
+    """compare and swap the session. false means the event was outdated and got thrown away"""
+    import dropbox as _dbxm
+    if oq:
+        dbx.files_upload(json.dumps(oq[1], separators=(',', ':')).encode('utf-8'), f'{_LIVE_DIR}/q/{oq[0]}.q',
+                         mode=_dbxm.files.WriteMode.overwrite, mute=True)
+    me = out['dev']
+    for _ in range(5):
+        cur, rev, _sm = _live_read(dbx)
+        doc = {k: v for k, v in out.items() if k not in ('k', 'pt', 'base')}
+        old = _time.time() - out['pt'] > _LIVE_STALE
+        cur_ep = int((cur or {}).get('ep') or 0)
+        if cur is None or out['k'] == 'claim':
+            # a late claim only counts if nobody else claimed in the meantime
+            if cur is not None and old and cur_ep != out['base']:
+                break
+            doc['own'], doc['ep'] = me, cur_ep + 1
+        else:
+            owner = cur.get('own') == me
+            if cur_ep != out['base'] or (out['k'] == 'hb' and (old or not owner)) or (old and not owner):
+                break
+            doc['own'], doc['ep'] = cur.get('own'), cur_ep
+        doc['by'] = me
+        mode = _dbxm.files.WriteMode.update(rev) if rev else _dbxm.files.WriteMode.add
+        try:
+            md = dbx.files_upload(json.dumps(doc, separators=(',', ':')).encode('utf-8'), _LIVE_SESSION,
+                                  mode=mode, mute=True, strict_conflict=True)
+        except Exception as e:
+            if 'conflict' in str(e).lower():
+                continue
+            raise
+        with _live_cv:
+            _live['cur'] = (doc, md.rev, calendar.timegm(md.server_modified.timetuple()) * 1000)
+            _live['ep'] = doc['ep']
+            _live['seen_rev'] = md.rev
+            _live['first'] = False
+        return True
+    else:
+        raise RuntimeError('session kept changing')
+    with _live_cv:
+        _live['cur'] = (cur, rev, _sm)
+        _live['force'] = True
+    return False
+
 def _live_sender():
     while True:
         _live['out_ev'].wait(10)
@@ -12259,34 +12301,17 @@ def _live_sender():
             dbx = _dbx()
             if dbx is None:
                 raise RuntimeError('no dropbox client')
-            import dropbox as _dbxm
-            wm = _dbxm.files.WriteMode.overwrite
-            me = out['dev']
-            _live['first'] = False
-            if oq:
-                dbx.files_upload(json.dumps(oq[1], separators=(',', ':')).encode('utf-8'), f'{_LIVE_DIR}/{me}.q', mode=wm, mute=True)
-                with _live_cv:
-                    _live['up_qh'] = oq[0]
-            _upmd = dbx.files_upload(json.dumps(out, separators=(',', ':')).encode('utf-8'), f'{_LIVE_DIR}/{me}.json', mode=wm, mute=True)
+            _live_commit(dbx, out, oq)
             ok = True
-            try:
-                # from here on our last event is dated by dropbox's clock too, same timebase as the peer docs
-                _k = (calendar.timegm(_upmd.server_modified.timetuple()), int(out['ts']))
-                with _live_cv:
-                    if _live['out'] is None:  # a newer event is already waiting, its own upload settles the key
-                        _live['my_ts'] = _k
-            except Exception:
-                pass
         except Exception as e:
-            _log_dbx.warning(f'[live] upload failed: {e}')
+            _log_dbx.warning(f'[live] commit failed: {e}')
         finally:
             with _live_cv:
                 _live['busy'] = False
                 if not ok:
-                    # keep what we have so the next try, or the next event, still carries it
                     if _live['out'] is None:
                         _live['out'] = out
-                    if oq and _live['out_q'] is None and _live['up_qh'] != oq[0]:
+                    if oq and _live['out_q'] is None:
                         _live['out_q'] = oq
                     _live['out_ev'].set()
         if not ok:
@@ -12343,29 +12368,24 @@ def api_live_push():
         _log_dbx.debug(f'[live] bad push: {e}')
         return jsonify({'ok': False})
     qh = _live_qhash(payload) if payload is not None else None
+    kind = b.get('k') if b.get('k') in ('claim', 'hb') else 'cmd'
     with _live_cv:
         if qh is not None:
-            if _live['out_q'] and _live['out_q'][0] == qh:
-                qsrc = me  # already queued for upload
-            elif qh == _live['up_qh']:
-                qsrc = me
-                _live['out_q'] = None
-            elif qh == _live['qh_cur'] and _live['qsrc_cur'] and _live['qsrc_cur'] != me:
-                qsrc = _live['qsrc_cur']  # the queue we adopted from a peer, its file already has it
-                _live['out_q'] = None
-            else:
-                _live['out_q'] = (qh, payload)
-                qsrc = me
+            _live['out_q'] = (qh, payload)
             _live['qh_cur'] = qh
-            _live['qsrc_cur'] = qsrc
         else:
-            qh, qsrc = _live['qh_cur'], _live['qsrc_cur']
+            qh = _live['qh_cur']
             if qh is None:
                 return jsonify({'ok': False, 'needq': True})
         doc['qh'] = qh
-        doc['qsrc'] = qsrc
-        _live['out'] = doc  # latest wins: a doc still waiting while the previous upload runs gets replaced
-        _live['my_ts'] = max(_live['my_ts'], (int(doc['ts'] // 1000), int(doc['ts'])))
+        prev = _live['out']
+        doc['k'], doc['pt'], doc['base'] = kind, _time.time(), _live['ep']
+        if prev is not None and kind != 'claim':
+            if prev['k'] == 'claim':
+                doc['k'], doc['pt'], doc['base'] = 'claim', prev['pt'], prev['base']
+            elif kind == 'hb' and prev['k'] == 'cmd':
+                return jsonify({'ok': True, 'qh': qh})
+        _live['out'] = doc
         _live['out_ev'].set()
     return jsonify({'ok': True, 'qh': qh})
 
@@ -12388,9 +12408,16 @@ def api_live_poll():
             _live_cv.wait(wait)
         s, pk, my = _live['seq'], _live['peer'], _live['my_ts']
     out = {'on': True, 'seq': s, 'me': _dbx_get_device_id(), 'boot': _live['boot']}
-    if pk is not None and s > seq and (pk['te'] > my or (_live['first'] and pk['doc'].get('pl'))):
+    if pk is not None and s > seq:
+        with _live_cv:
+            if _live['out'] is not None or _live['busy']:
+                out['seq'] = seq  # something local is still being committed, ask again
+                time.sleep(0.2)
+                return jsonify(out)
+            _live['ep'] = pk['ep']
         out['doc'] = pk['doc']
         out['sm'] = pk['sm']
+        out['force'] = pk['force']
         if pk['queue'] is not None and pk['qh'] != qh:
             out['queue'] = pk['queue']
     return jsonify(out)
@@ -23755,6 +23782,7 @@ function _prefetchMvForSongImpl(song) {
     }
     if (!song) return;
     if (LIVE.on && !LIVE.applying) LIVE.floor = Math.max(LIVE.floor, _liveNow());
+    if (LIVE.on && !LIVE.applying && navigator.userActivation?.isActive) LIVE.claim = Date.now();
     _playLock = true;
     // _forcePlay=true  → always play (auto-advance, explicit click)
     // _forcePlay=false → keep current S.isPlaying (switch while paused stays paused)
@@ -24136,7 +24164,10 @@ function _mvOnSettingChange() {
 async function togglePlay() {
   _lastHighlightId = null; // force updateHighlights to re-scan on next call
   if (S.ghost) _liveTakeover(); // live sync: play on a ghost device = switch playback here, the normal branch below starts it
-  else if (LIVE.on) LIVE.floor = Math.max(LIVE.floor, _liveNow());
+  else if (LIVE.on) {
+    LIVE.floor = Math.max(LIVE.floor, _liveNow());
+    if (!S.isPlaying) LIVE.claim = Date.now();
+  }
   _enqueueCmd(async () => {
     try {
       if (!S.cur && !engine.hasPaused) return;
@@ -32496,10 +32527,10 @@ function _liveCheck(force) {
   }
   if (!why && !g && S.isPlaying && now - L.at > 20000) why = 'hb';
   if (!why) return;
-  _liveSend(g ? g.owner : 'me', sig, why === 'seek' || why === 'force');
+  _liveSend(g ? g.owner : 'me', sig, why === 'seek' || why === 'force', why);
 }
 
-async function _liveSend(own, sig, sk) {
+async function _liveSend(own, sig, sk, why) {
   if (LIVE.sending) { LIVE.again = true; return; }
   LIVE.sending = true;
   let okSend = false;
@@ -32507,12 +32538,14 @@ async function _liveSend(own, sig, sk) {
     const doc = _liveDoc(own);
     if (sk) doc.sk = 1;
     const qs = _liveQsig();
-    const body = { doc };
+    const claim = !S.ghost && LIVE.claim && Date.now() - LIVE.claim < 10000;
+    const body = { doc, k: claim ? 'claim' : (why === 'hb' ? 'hb' : 'cmd') };
     if (qs !== LIVE.lastQ) body.queue = _liveQueueBody();
     let r = await api('POST', '/api/live/push', body);
     if (r && r.needq && !body.queue) { body.queue = _liveQueueBody(); r = await api('POST', '/api/live/push', body); }
     if (r && r.ok) {
       okSend = true;
+      if (claim) LIVE.claim = 0;
       LIVE.lastQ = qs;
       if (r.qh) LIVE.qh = r.qh;
       LIVE.last = { sig, pos: doc.pos, at: doc.ts - LIVE.clk, pl: doc.pl };
@@ -32714,7 +32747,7 @@ async function _liveApply(pk) {
   const d = pk.doc;
   if (!d || !S.library.length || S.se) return;
   if (!S.ghost) { const _w0 = Date.now(); while ((_cmdRunning || _cmdQueue.length) && Date.now() - _w0 < 4000) await _liveSleep(40); }
-  if (d.ts && d.ts < LIVE.floor) return; // older than our own last local action (takeover, play, pause, song change)
+  if (!pk.force && d.ts && d.ts < LIVE.floor) return; // older than our own last local action (takeover, play, pause, song change)
   LIVE.applying = true;
   try {
     const rcv = Date.now();
@@ -32841,6 +32874,7 @@ function _liveTakeover() {
   if (!g) return;
   const pos = _liveGhostPos();
   LIVE.floor = _liveNow();
+  LIVE.claim = Date.now();
   LIVE.tkAt = Date.now();
   LIVE.tkPos = pos;
   S.ghost = null;
