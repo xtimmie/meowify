@@ -12272,7 +12272,7 @@ def _live_commit(dbx, out, oq):
             doc['own'], doc['ep'] = me, cur_ep + 1
         else:
             owner = cur.get('own') == me
-            if cur_ep != out['base'] or (out['k'] == 'hb' and (old or not owner)) or (old and not owner):
+            if cur_ep != out['base'] or (out['k'] == 'hb' and (old or not owner or (cur.get('by') != me and rev != _live['seen_rev']))) or (old and not owner):
                 break
             doc['own'], doc['ep'] = cur.get('own'), cur_ep
         doc['by'] = me
@@ -12328,7 +12328,7 @@ def _live_sender():
                 nxt = _live['out']
                 if not ok:
                     _live['gap'] = True
-                    if nxt is None:
+                    if nxt is None and out['k'] != 'hb':
                         _live['out'] = out
                     elif out['k'] == 'claim' and nxt['k'] != 'claim':
                         nxt['k'], nxt['pt'], nxt['base'] = 'claim', out['pt'], out['base']
@@ -24204,6 +24204,7 @@ async function togglePlay() {
     g.pl = !g.pl;
     if (g.pl) { startVolRot(); startSpikyRot(); } else stopVolRot();
     updatePlayBtn();
+    LIVE.mute = 0;
     _liveCheck(false);
     return;
   }
@@ -32569,7 +32570,7 @@ function _liveCheck(force) {
   const pos = g ? _liveGhostPos() : _liveLocalPos();
   const L = LIVE.last;
   // first look, or a change nobody asked for on a device that isnt playing: baseline only, nothing to announce
-  if (!L || (!force && (g || !LIVE.owner) && now - LIVE.intent > 4000)) { LIVE.last = { sig, pos, at: now, pl: _uiPlaying() }; return; }
+  if (!L || (!force && ((g && now - LIVE.intent > 4000) || (!g && !LIVE.owner)))) { LIVE.last = { sig, pos, at: now, pl: _uiPlaying() }; return; }
   let why = force ? 'force' : (sig !== L.sig ? 'state' : null);
   if (!why) {
     const pred = L.pl ? L.pos + (now - L.at) / 1000 : L.pos;
