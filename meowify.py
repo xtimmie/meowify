@@ -13601,6 +13601,96 @@ def _upd_android_run(kind, names=None):
     else:
         raise RuntimeError('not available on android')
 
+_UPD_MU_REPO = 'xtimmie/motionui'
+_UPD_MU_SRC = ('motionui.js', 'components.css', 'theme.css', 'preview.html')
+
+def _upd_src_ref(repo):
+    try:
+        c = json.loads(_upd_get(f'https://api.github.com/repos/{repo}/commits/main', timeout=10).decode('utf-8'))
+        sha = str(c.get('sha') or '')
+        if re.fullmatch(r'[0-9a-f]{40}', sha):
+            return sha
+    except Exception:
+        pass
+    return 'main'
+
+def _upd_src_tag(ref):
+    return 'src-' + ref[:7]
+
+def _upd_do_src_app():
+    _upd_set('running', 'looking up main...')
+    ref = _upd_src_ref(_UPD_REPO)
+    tag = _upd_src_tag(ref)
+    info = _upd_install_info()
+    _upd_set('running', 'downloading meowify.py...')
+    data = _upd_get(f'https://raw.githubusercontent.com/{_UPD_REPO}/{ref}/meowify.py', timeout=120)
+    if b'APP_VERSION' not in data:
+        raise RuntimeError('meowify.py download looks wrong')
+    compile(data.decode('utf-8'), 'meowify.py', 'exec')
+    _upd_set('running', 'installing update...')
+    bak = _APP_DIR / 'backup'
+    bak.mkdir(exist_ok=True)
+    for name in _UPD_FILES:
+        cur = _APP_DIR / name
+        if cur.exists():
+            shutil.copy2(cur, bak / name)
+    (bak / 'install.json').write_text(json.dumps(info), encoding='utf-8')
+    shutil.rmtree(bak / 'motionui', ignore_errors=True)
+    (bak / 'motionui_path.txt').write_text(str(MOTIONUI_DIR), encoding='utf-8')
+    staged = _APP_DIR / 'meowify.py.new'
+    staged.write_bytes(data)
+    os.replace(staged, _APP_DIR / 'meowify.py')
+    info['src'] = dict(info.get('src') or {}, app=tag)
+    _INSTALL_JSON.write_text(json.dumps(info), encoding='utf-8')
+    (_APP_DIR / '.booting').write_text('pending', encoding='utf-8')
+    _upd_set('done', f'meowify.py updated to {tag}, restart to apply', True)
+
+def _upd_do_src_motionui():
+    import tempfile
+    dest = Path(MOTIONUI_DIR)
+    if (dest / '.git').exists():
+        raise RuntimeError('motionui is a git checkout, pull it with git')
+    _upd_set('running', 'looking up main...')
+    ref = _upd_src_ref(_UPD_MU_REPO)
+    tag = _upd_src_tag(ref)
+    info = _upd_install_info()
+    tmp = Path(tempfile.mkdtemp(prefix='meowify-upd-'))
+    try:
+        src = tmp / 'mu'
+        src.mkdir()
+        for name in _UPD_MU_SRC:
+            _upd_set('running', f'downloading {name}...')
+            try:
+                (src / name).write_bytes(_upd_get(f'https://raw.githubusercontent.com/{_UPD_MU_REPO}/{ref}/{name}', timeout=60))
+            except Exception:
+                if name in _MU_REQUIRED:
+                    raise
+        if not all((src / f).exists() for f in _MU_REQUIRED):
+            raise RuntimeError('motionui download looks wrong')
+        _upd_set('running', 'installing motionui...')
+        bak = _APP_DIR / 'backup'
+        bak.mkdir(exist_ok=True)
+        for name in _UPD_FILES:
+            cur = _APP_DIR / name
+            if cur.exists():
+                shutil.copy2(cur, bak / name)
+        (bak / 'install.json').write_text(json.dumps(info), encoding='utf-8')
+        (bak / 'motionui_path.txt').write_text(str(MOTIONUI_DIR), encoding='utf-8')
+        shutil.rmtree(bak / 'motionui', ignore_errors=True)
+        if dest.exists():
+            shutil.copytree(dest, bak / 'motionui')
+            shutil.rmtree(dest, ignore_errors=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, dest)
+        (dest / '.tag').write_text(tag, encoding='utf-8')
+        info['motionui'] = tag
+        info['src'] = dict(info.get('src') or {}, motionui=tag)
+        _INSTALL_JSON.write_text(json.dumps(info), encoding='utf-8')
+        (_APP_DIR / '.booting').write_text('pending', encoding='utf-8')
+        _upd_set('done', f'motionui updated to {tag}, restart to apply', True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 def _upd_run(kind, names=None):
     try:
         if IS_ANDROID:
@@ -13609,6 +13699,10 @@ def _upd_run(kind, names=None):
             _upd_do_app()
         elif kind == 'motionui':
             _upd_do_motionui()
+        elif kind == 'src_app':
+            _upd_do_src_app()
+        elif kind == 'src_motionui':
+            _upd_do_src_motionui()
         elif kind == 'repair':
             _upd_do_repair()
         else:
@@ -13918,7 +14012,7 @@ def api_update_status():
 def api_update_apply():
     body = request.get_json(silent=True) or {}
     kind = body.get('id')
-    if kind not in ('app', 'motionui', 'deps', 'repair'):
+    if kind not in ('app', 'motionui', 'deps', 'repair', 'src_app', 'src_motionui'):
         return jsonify({'error': 'bad id'}), 400
     names = body.get('packages') if isinstance(body.get('packages'), list) else None
     ok, why = _upd_can_apply()
@@ -45210,6 +45304,7 @@ function renderSettings() {
       ${_sectionMatch('updates') ? section('updates', _updatesHtml(row, rowDisabled)) : ''}
 
       ${_sectionMatch('debug') ? section('debug', `
+        ${_updSrcRows(row)}
         ${row('motionui location', 'folder containing motionui.js, theme.css and components.css, applies instantly by reloading the page, empty = automatic lookup', `<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><div style="display:flex;gap:8px;align-items:center"><input class="input" id="mu-path-in" type="text" autocomplete="off" value="${(CFG.motionui_path_override || '').replace(/"/g, '&quot;')}" placeholder="automatic" style="width:260px;padding:10px 14px"><button class="btn btn-out mu-ripple" onclick="_muPathApply(false)">apply</button><button class="btn btn-out mu-ripple" onclick="_muPathApply(true)">reset</button></div><div id="mu-path-cur" style="font:var(--type-label-small);color:var(--color-on-surface-variant);word-break:break-all;text-align:right"></div><div id="mu-path-msg" style="font:var(--type-label-small);color:var(--color-error);text-align:right"></div></div>`)}
       `) : ''}
     </div>`;
@@ -45577,6 +45672,22 @@ document.addEventListener('mu:themechange', (ev) => {
     if (_iconSig() !== _icoLastSig) _iconExport().catch(() => {});
   }, 60000);
 });
+
+function _updSrc(kind) {
+  const what = kind === 'src_app' ? 'meowify.py' : 'the motionui files';
+  if (!confirm('this installs the newest unreleased ' + what + ' straight from the main branch on github. it can be broken or newer than the rest of your install. repair install in the updates tab brings the release back. continue?')) return;
+  _updApply(kind);
+}
+
+function _updSrcRows(row) {
+  const st = window._UPD_ST || {};
+  const busy = st.state === 'running';
+  const btn = kind => `<button class="btn btn-out mu-ripple" ${busy ? 'disabled' : ''} onclick="_updSrc('${kind}')">update</button>`;
+  return row('meowify from github', 'downloads meowify.py from the main branch instead of a release, packages still go through the normal updater', btn('src_app'))
+    + _updStatusRow(row, st, 'src_app')
+    + row('motionui from github', 'downloads motionui.js, components.css, theme.css and preview.html from the main branch instead of a release', btn('src_motionui'))
+    + _updStatusRow(row, st, 'src_motionui');
+}
 
 function _updRepair() {
   if (!confirm('repair the install? this re-downloads meowify, motionui and packages at your current version. your library, playlists and settings are not touched.')) return;
