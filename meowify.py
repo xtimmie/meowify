@@ -3159,7 +3159,7 @@ def _gs_song(sid):
             song['genius_url'] = url or f'https://genius.com/songs/{gsid}'
         if not _lyrics_mark(sid):
             res = _lyrics_genius_job(song, 'sync')
-            if res.get('fail') == 'rate_limited':
+            if res.get('fail') in ('rate_limited', 'http_403', 'http_503'):
                 _genius_sync_block()
                 return
         _genius_refresh_meta(sid)
@@ -13853,7 +13853,7 @@ def _upd_and_do_src_app():
     tag = _upd_src_tag(ref)
     nb = _upd_src_bridge(ref)
     if nb and _BRIDGE_LEVEL < nb:
-        raise RuntimeError('main needs a newer apk first')
+        raise RuntimeError(f'main needs a newer apk first (apk level {_BRIDGE_LEVEL}, main wants {nb})')
     info = _upd_install_info()
     tmp = Path(tempfile.mkdtemp(prefix='meowify-upd-'))
     try:
