@@ -13598,6 +13598,10 @@ def _upd_android_run(kind, names=None):
         _upd_and_do_motionui()
     elif kind == 'deps':
         _upd_and_do_deps(names)
+    elif kind == 'src_app':
+        _upd_and_do_src_app()
+    elif kind == 'src_motionui':
+        _upd_and_do_src_motionui()
     else:
         raise RuntimeError('not available on android')
 
@@ -13687,6 +13691,74 @@ def _upd_do_src_motionui():
         info['src'] = dict(info.get('src') or {}, motionui=tag)
         _INSTALL_JSON.write_text(json.dumps(info), encoding='utf-8')
         (_APP_DIR / '.booting').write_text('pending', encoding='utf-8')
+        _upd_set('done', f'motionui updated to {tag}, restart to apply', True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def _upd_src_bridge(ref):
+    try:
+        kt = _upd_get(f'https://raw.githubusercontent.com/{_UPD_REPO}/{ref}/android/app/src/main/java/com/xtim/meowify/ServerService.kt', timeout=20).decode('utf-8', 'replace')
+        m = re.search(r'BRIDGE_LEVEL\s*=\s*(\d+)', kt)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+def _upd_and_do_src_app():
+    import tempfile
+    _upd_set('running', 'looking up main...')
+    ref = _upd_src_ref(_UPD_REPO)
+    tag = _upd_src_tag(ref)
+    nb = _upd_src_bridge(ref)
+    if nb and _BRIDGE_LEVEL < nb:
+        raise RuntimeError('main needs a newer apk first')
+    info = _upd_install_info()
+    tmp = Path(tempfile.mkdtemp(prefix='meowify-upd-'))
+    try:
+        for name in _UPD_FILES_AND:
+            _upd_set('running', f'downloading {name}...')
+            data = _upd_get(f'https://raw.githubusercontent.com/{_UPD_REPO}/{ref}/{name}', timeout=120)
+            if name == 'meowify.py' and b'APP_VERSION' not in data:
+                raise RuntimeError('meowify.py download looks wrong')
+            compile(data.decode('utf-8'), name, 'exec')
+            (tmp / name).write_bytes(data)
+        _upd_set('running', 'installing update...')
+        _upd_and_arm()
+        for name in _UPD_FILES_AND:
+            staged = _OTA_DIR / (name + '.new')
+            shutil.copy2(tmp / name, staged)
+            os.replace(staged, _OTA_DIR / name)
+        info['src'] = dict(info.get('src') or {}, app=tag)
+        _upd_and_save_info(info)
+        _upd_set('done', f'meowify updated to {tag}, restart to apply', True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def _upd_and_do_src_motionui():
+    import tempfile
+    _upd_set('running', 'looking up main...')
+    ref = _upd_src_ref(_UPD_MU_REPO)
+    tag = _upd_src_tag(ref)
+    tmp = Path(tempfile.mkdtemp(prefix='meowify-upd-'))
+    try:
+        src = tmp / 'mu'
+        src.mkdir()
+        for name in _UPD_MU_SRC:
+            _upd_set('running', f'downloading {name}...')
+            try:
+                (src / name).write_bytes(_upd_get(f'https://raw.githubusercontent.com/{_UPD_MU_REPO}/{ref}/{name}', timeout=60))
+            except Exception:
+                if name in _MU_REQUIRED:
+                    raise
+        if not all((src / f).exists() for f in _MU_REQUIRED):
+            raise RuntimeError('motionui download looks wrong')
+        _upd_set('running', 'installing motionui...')
+        _upd_and_arm()
+        _upd_and_swap_dir(src, _OTA_DIR / 'motionui')
+        (_OTA_DIR / 'motionui' / '.tag').write_text(tag, encoding='utf-8')
+        info = _upd_install_info()
+        info['motionui'] = tag
+        info['src'] = dict(info.get('src') or {}, motionui=tag)
+        _upd_and_save_info(info)
         _upd_set('done', f'motionui updated to {tag}, restart to apply', True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
