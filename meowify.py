@@ -11960,7 +11960,7 @@ _live = {
     'up_qh': None, 'qh_cur': None, 'qsrc_cur': None,
     'docs': {}, 'rev': {}, 'qcache': {},
     'maps': None, 'maps_t': 0.0, 'started': False,
-    'ep': 0, 'cur': None, 'seen_rev': None, 'force': False,
+    'ep': 0, 'cur': None, 'seen_rev': None, 'force': False, 'gap': False,
 }
 
 def _live_enabled():
@@ -12130,7 +12130,7 @@ def _live_deliver(dbx):
         if payload is None:
             return
     packet = {
-        'sm': sm, 'qh': qh, 'ep': int(doc.get('ep') or 0), 'force': force,
+        'sm': sm, 'qh': qh, 'ep': int(doc.get('ep') or 0), 'force': force, 'gap': _live['gap'],
         'doc': _live_doc_out(doc),
         'queue': _live_queue_out(payload) if payload is not None else None,
     }
@@ -12140,6 +12140,7 @@ def _live_deliver(dbx):
         _live['peer'] = packet
         _live['seen_rev'] = rev
         _live['force'] = False
+        _live['gap'] = False
         _live['first'] = False
         _live['seq'] += 1
         if qh:
@@ -12198,6 +12199,18 @@ def _live_pull(dbx, cur):
     _live_ingest(dbx, ents)
     return cur
 
+def _live_gc(dbx):
+    """queue files are immutable, so old unreferenced ones have to be removed"""
+    try:
+        keep = f"{((_live['cur'] or ({},))[0]).get('qh')}.q"
+        cutoff = _time.time() - 172800
+        for e in dbx.files_list_folder(_LIVE_DIR + '/q').entries:
+            sm = getattr(e, 'server_modified', None)
+            if sm and e.name != keep and calendar.timegm(sm.timetuple()) < cutoff:
+                dbx.files_delete_v2(e.path_lower)
+    except Exception as ex:
+        _log_dbx.debug(f'[live] gc: {ex}')
+
 def _live_watcher():
     cur = None
     while True:
@@ -12212,6 +12225,7 @@ def _live_watcher():
                 continue
             if cur is None:
                 cur = _live_bootstrap(dbx)
+                _live_gc(dbx)
                 continue
             if _live['again'] or _live['relist']:
                 time.sleep(1.5)
@@ -12225,6 +12239,8 @@ def _live_watcher():
             r = dbx.files_list_folder_longpoll(cur, timeout=60)
             if r.changes:
                 cur = _live_pull(dbx, cur)
+            if _live['out'] is None and not _live['again']:
+                _live['gap'] = False
             if getattr(r, 'backoff', None):
                 time.sleep(min(int(r.backoff), 30))
         except Exception as e:
@@ -12233,6 +12249,7 @@ def _live_watcher():
                 continue
             if 'reset' in m:
                 cur = None
+            _live['gap'] = True
             _log_dbx.debug(f'[live] watch: {e}')
             time.sleep(3)
 
@@ -12308,12 +12325,18 @@ def _live_sender():
         finally:
             with _live_cv:
                 _live['busy'] = False
+                nxt = _live['out']
                 if not ok:
-                    if _live['out'] is None:
+                    _live['gap'] = True
+                    if nxt is None:
                         _live['out'] = out
+                    elif out['k'] == 'claim' and nxt['k'] != 'claim':
+                        nxt['k'], nxt['pt'], nxt['base'] = 'claim', out['pt'], out['base']
                     if oq and _live['out_q'] is None:
                         _live['out_q'] = oq
                     _live['out_ev'].set()
+                elif nxt is not None and nxt['base'] == out['base']:
+                    nxt['base'] = _live['ep']  # it was made on top of what just got committed
         if not ok:
             time.sleep(2)
         elif dbx is not None:
@@ -12410,14 +12433,17 @@ def api_live_poll():
     out = {'on': True, 'seq': s, 'me': _dbx_get_device_id(), 'boot': _live['boot']}
     if pk is not None and s > seq:
         with _live_cv:
-            if _live['out'] is not None or _live['busy']:
-                out['seq'] = seq  # something local is still being committed, ask again
-                time.sleep(0.2)
-                return jsonify(out)
-            _live['ep'] = pk['ep']
+            pending = _live['out'] is not None or _live['busy']
+            if not pending:
+                _live['ep'] = pk['ep']
+        if pending:
+            out['seq'] = seq  # something local is still being committed, ask again
+            time.sleep(0.2)
+            return jsonify(out)
         out['doc'] = pk['doc']
         out['sm'] = pk['sm']
         out['force'] = pk['force']
+        out['gap'] = pk['gap']
         if pk['queue'] is not None and pk['qh'] != qh:
             out['queue'] = pk['queue']
     return jsonify(out)
@@ -23782,7 +23808,13 @@ function _prefetchMvForSongImpl(song) {
     }
     if (!song) return;
     if (LIVE.on && !LIVE.applying) LIVE.floor = Math.max(LIVE.floor, _liveNow());
-    if (LIVE.on && !LIVE.applying && navigator.userActivation?.isActive) LIVE.claim = Date.now();
+    if (S.ghost && !LIVE.applying) {
+      if (CFG.live_pb_remote !== false) { _liveGhostPick(song); return; }
+      S.ghost = null;  // remote control off: picking a song switches playback here
+      LIVE.owner = false;
+      _liveClaim();
+    }
+    if (LIVE.on && !LIVE.applying && !LIVE.det && Date.now() - LIVE.intent < 4000) _liveClaim();
     _playLock = true;
     // _forcePlay=true  → always play (auto-advance, explicit click)
     // _forcePlay=false → keep current S.isPlaying (switch while paused stays paused)
@@ -24163,11 +24195,19 @@ function _mvOnSettingChange() {
 
 async function togglePlay() {
   _lastHighlightId = null; // force updateHighlights to re-scan on next call
-  if (S.ghost) _liveTakeover(); // live sync: play on a ghost device = switch playback here, the normal branch below starts it
-  else if (LIVE.on) {
-    LIVE.floor = Math.max(LIVE.floor, _liveNow());
-    if (!S.isPlaying) LIVE.claim = Date.now();
+  LIVE.intent = Date.now();
+  if (LIVE.on) LIVE.floor = Math.max(LIVE.floor, _liveNow());
+  if (S.ghost) { // follower: play / pause the owning device
+    const g = S.ghost;
+    g.pos = _liveGhostPos();
+    g.at = Date.now();
+    g.pl = !g.pl;
+    if (g.pl) { startVolRot(); startSpikyRot(); } else stopVolRot();
+    updatePlayBtn();
+    _liveCheck(false);
+    return;
   }
+  if (LIVE.on && !LIVE.det && !S.isPlaying) _liveClaim();
   _enqueueCmd(async () => {
     try {
       if (!S.cur && !engine.hasPaused) return;
@@ -24745,7 +24785,7 @@ function _updateMobNpSpiky() {
   if (!S.nowPlayingOpen) return;
   const btn = document.getElementById('mob-np-bplay');
   if (!btn) return;
-  btn.classList.toggle('playing', S.isPlaying);
+  btn.classList.toggle('playing', _uiPlaying());
 
   const isOpt = !CFG.spiky_play_btn_legacy && CFG.spiky_play_btn !== false;
   const canvas = document.getElementById('mob-np-spiky-canvas');
@@ -24975,7 +25015,7 @@ function wavySeekClick(e) {
 function updatePlayBtn() {
   try { _liveUiSync(); } catch (e) {}
   const btn = document.getElementById('bplay');
-  btn.classList.toggle('playing', S.isPlaying);
+  btn.classList.toggle('playing', _uiPlaying());
   btn.classList.toggle('has-song', !!(S.cur || engine.hasPaused));
   if ('mediaSession' in navigator) {
     if (S.cur) syncMediaAudio(S.cur, !S.isPlaying); // backstop: the decoy always ends up matching the real state
@@ -24984,7 +25024,7 @@ function updatePlayBtn() {
   }
     updateSpikyBtn();
     _updateMobNpSpiky();
-    if(window._morphPlayBtn) _morphPlayBtn(S.isPlaying);
+    if(window._morphPlayBtn) _morphPlayBtn(_uiPlaying());
   document.getElementById('mob-np-bshuf')?.classList.toggle('active', S.shuffle);
   const repClass = S.repeat === 'none' ? '' : S.repeat === 'one' ? 'active rep-one' : 'active';
   const mobRep = document.getElementById('mob-np-brep');
@@ -32351,7 +32391,15 @@ function _sessionBody(position) {
 // into "switch playback to this device". only events are sent (play, pause, seek, song change, queue edits), never
 // the position itself. a seek or a stall also shows up as drift against what peers predict, so it self-corrects
 // ═══════════════════════════════════════════════
-const LIVE = { on: false, run: false, seq: -1, qh: '', me: '', last: null, lastQ: '', applying: false, mute: 0, floor: 0, lastChk: 0, sending: false, again: false, uiDirty: false, clk: 0, clkAt: 0, tkAt: 0, tkPos: 0 };
+const LIVE = { on: false, run: false, seq: -1, qh: '', me: '', last: null, lastQ: '', applying: false, mute: 0, floor: 0, lastChk: 0, sending: false, again: false, uiDirty: false, clk: 0, clkAt: 0, tkAt: 0, tkPos: 0, owner: false, claim: 0, intent: 0, det: null, ui: '' };
+['pointerdown', 'keydown'].forEach(ev => window.addEventListener(ev, () => { LIVE.intent = Date.now(); }, true));
+// what the play button should show: a follower mirrors the playing device
+function _uiPlaying() { return S.ghost ? !!S.ghost.pl : S.isPlaying; }
+function _liveClaim() {
+  if (LIVE.owner) return;
+  LIVE.owner = true;
+  LIVE.claim = Date.now();
+}
 let _liveGid = 0;
 
 (function _liveCss() {
@@ -32361,6 +32409,7 @@ let _liveGid = 0;
   st.textContent = `
 #live-status{display:none;padding:3px 24px;font:var(--type-label-small);font-variation-settings:var(--fv-label);color:var(--color-primary);flex-shrink:0;background:var(--color-surface);text-align:center}
 #live-status.on{display:block}
+#live-status button{background:none;border:0;padding:0;margin-left:10px;font:inherit;color:inherit;text-decoration:underline;cursor:pointer}
 body.rs-full #app:not(.mobile) #main>#live-status{grid-column:1;grid-row:3}
 .live-ghost-svg{display:none;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:110px;height:110px;overflow:visible;pointer-events:none}
 .mob-np-playbtn .live-ghost-svg{width:160px;height:160px}
@@ -32449,7 +32498,7 @@ function _liveLocalPos() {
 function _liveGhostPos() {
   const g = S.ghost;
   if (!g) return 0;
-  const t = g.pos + (Date.now() - g.at) / 1000;
+  const t = g.pos + (g.pl ? (Date.now() - g.at) / 1000 : 0);
   return Math.max(0, g.dur ? Math.min(t, g.dur) : t);
 }
 
@@ -32468,7 +32517,7 @@ function _liveQsig() {
 
 function _liveSig() {
   return [
-    S.cur ? _liveOut(S.cur) : '', S.qi, S.ghost ? 2 : (S.isPlaying ? 1 : 0), S.repeat, S.shuffle ? 1 : 0, S.shuffleMode,
+    S.cur ? _liveOut(S.cur) : '', S.qi, S.ghost ? (S.ghost.pl ? 3 : 2) : (S.isPlaying ? 1 : 0), S.repeat, S.shuffle ? 1 : 0, S.shuffleMode,
     S.shuffleChoice, S.smartShuffle ? 1 : 0, S._chaosNext ? _liveOut(S._chaosNext) : '', (S._chaosHistory || []).length, _liveQsig(),
   ].join('~');
 }
@@ -32479,7 +32528,7 @@ function _liveDoc(own) {
   const nsw = S.queue.slice(0, S.qi).filter(s => s && s._qsw).length;
   const pos = g ? _liveGhostPos() : _liveLocalPos();
   return {
-    ts: _liveNow(), own, hb: 1, pl: g ? true : !!S.isPlaying,
+    ts: _liveNow(), own, hb: 1, pl: g ? !!g.pl : !!S.isPlaying,
     sid: _liveOut(cur), pos: +pos.toFixed(2),
     dur: g ? (g.dur || cur.duration || 0) : (engine.duration || S._restoredDuration || cur.duration || 0),
     qi: chaos ? 0 : S.qi - nsw,
@@ -32508,24 +32557,25 @@ function _liveQueueBody() {
 
 // called from saveSession() (every real event + every 500ms while playing) and from a 400ms timer
 function _liveCheck(force) {
-  if (!LIVE.on || LIVE.applying || !S.cur || S.se) return;
+  if (!LIVE.on || LIVE.applying || LIVE.det || !S.cur || S.se) return;
   const now = Date.now();
   if (!force && (now < LIVE.mute || now - LIVE.lastChk < 100)) return;
   LIVE.lastChk = now;
   const g = S.ghost;
-  if (g && CFG.live_pb_remote === false) return; // locked ghost is read only, it never publishes
+  if (g && CFG.live_pb_remote === false && LIVE.last && !!g.pl === LIVE.last.pl) return; // remote control off: only play / pause goes out
   // a fresh song whose audio hasnt started yet: wait, so the event carries the real start position
   if (!g && S.isPlaying && !engine.cur && !engine._stream) return;
   const sig = _liveSig();
   const pos = g ? _liveGhostPos() : _liveLocalPos();
   const L = LIVE.last;
-  if (!L) { LIVE.last = { sig, pos, at: now, pl: !!(g || S.isPlaying) }; return; } // first look: baseline only, nothing to announce
+  // first look, or a change nobody asked for on a device that isnt playing: baseline only, nothing to announce
+  if (!L || (!force && (g || !LIVE.owner) && now - LIVE.intent > 4000)) { LIVE.last = { sig, pos, at: now, pl: _uiPlaying() }; return; }
   let why = force ? 'force' : (sig !== L.sig ? 'state' : null);
   if (!why) {
     const pred = L.pl ? L.pos + (now - L.at) / 1000 : L.pos;
     if (Math.abs(pos - pred) > (L.pl ? 1.5 : 0.6)) why = 'seek';
   }
-  if (!why && !g && S.isPlaying && now - L.at > 20000) why = 'hb';
+  if (!why && !g && LIVE.owner && now - L.at > 20000) why = 'hb';
   if (!why) return;
   _liveSend(g ? g.owner : 'me', sig, why === 'seek' || why === 'force', why);
 }
@@ -32566,6 +32616,23 @@ function _liveMk(id, lib) {
   const gone = (sid, lid) => ({ id: sid, _lid: lid, title: 'not on this device', artist: '', album: '', duration: 0, _gone: true });
   if (id[0] === '~') return gone(id, undefined);
   return lib.get(id) || gone('!' + id, id);
+}
+
+// a song picked on a follower plays on the device that owns playback
+function _liveGhostPick(song) {
+  const g = S.ghost;
+  S.cur = song;
+  g.pos = 0;
+  g.at = Date.now();
+  g.pl = true;
+  g.dur = song.duration || 0;
+  updatePlayerUI(song);
+  _liveLyricsFor(song);
+  updateHighlights();
+  updatePlayBtn();
+  updateProg(0, g.dur);
+  if (S.queueOpen) { try { renderQueueSidebar(); } catch (e) {} }
+  _liveCheck(true);
 }
 
 function _liveApplyModes(d) {
@@ -32672,7 +32739,7 @@ function _liveShowPaused(song, pos, dur) {
 async function _liveSettle(song, pos, dur, produce, ghost, d, rcv) {
   const _lp0 = pos + (produce || ghost ? (Date.now() - rcv) / 1000 : 0), _lt0 = Date.now();
   if (!song) return;
-  if (produce || ghost) { // time spent waiting in the command queue still counts
+  if (produce || (ghost && d.pl)) { // time spent waiting in the command queue still counts
     pos += (Date.now() - rcv) / 1000;
     if (dur) pos = Math.min(pos, dur);
   }
@@ -32681,8 +32748,8 @@ async function _liveSettle(song, pos, dur, produce, ghost, d, rcv) {
     S.isPlaying = false;
     S.cur = song;
     delete engine._restoredPosition;
-    S.ghost = { owner: d.own, name: d.nm || 'another device', pos, at: Date.now(), dur: dur || song.duration || 0, hb: !!d.hb, docAt: Date.now() };
-    stopVolRot();
+    S.ghost = { owner: d.own, name: d.nm || 'another device', pos, at: Date.now(), dur: dur || song.duration || 0, hb: !!d.hb, pl: !!d.pl, docAt: Date.now() };
+    if (d.pl) { startVolRot(); startSpikyRot(); } else stopVolRot();
     updatePlayerUI(song);
     _liveLyricsFor(song);
     updateHighlights();
@@ -32743,11 +32810,21 @@ async function _liveSettle(song, pos, dur, produce, ghost, d, rcv) {
   updateHighlights();
 }
 
-async function _liveApply(pk) {
+async function _liveApply(pk, resync) {
   const d = pk.doc;
   if (!d || !S.library.length || S.se) return;
   if (!S.ghost) { const _w0 = Date.now(); while ((_cmdRunning || _cmdQueue.length) && Date.now() - _w0 < 4000) await _liveSleep(40); }
-  if (!pk.force && d.ts && d.ts < LIVE.floor) return; // older than our own last local action (takeover, play, pause, song change)
+  if (!pk.force && !resync && d.ts && d.ts < LIVE.floor) return; // older than our own last local action (takeover, play, pause, song change)
+  const foreign = d.own !== LIVE.me;
+  // keep unsynced: after losing contact, ask before following instead of doing it right away
+  if (!resync && (LIVE.det || (CFG.live_pb_keep === true && (pk.force || pk.gap) && foreign && !S.ghost && S.cur && (S.isPlaying || pk.force)))) {
+    LIVE.det = { name: d.nm || 'another device', pl: !!d.pl, hidden: !!(LIVE.det && LIVE.det.hidden) };
+    LIVE.owner = false;
+    LIVE.claim = 0;
+    _liveUiSync();
+    return;
+  }
+  LIVE.owner = !foreign;
   LIVE.applying = true;
   try {
     const rcv = Date.now();
@@ -32791,14 +32868,10 @@ async function _liveApply(pk) {
     }
     S.cur = song;
     // who makes the sound
-    const apOn = CFG.live_pb_autopause !== false;
     const ownMe = !!LIVE.me && d.own === LIVE.me;
-    let produce = false, ghost = false;
-    if (playing) {
-      if (ownMe) produce = true;
-      else if (apOn || !S.isPlaying) ghost = true;
-      else produce = true; // autopause off and we are playing too: keep playing, just follow
-    }
+    const age = pk.sm ? Math.max(0, rcvN - pk.sm) : 0;
+    let produce = ownMe && playing;
+    const ghost = !ownMe && !!d.hb && age < 45000; // follow a live owner, playing or paused
     if (song._gone) produce = false;
     const _gen = LIVE.gen = (LIVE.gen | 0) + 1;
     await Promise.race([
@@ -32815,7 +32888,8 @@ async function _liveApply(pk) {
     LIVE.lastQ = _liveQsig();
     // asked to play a row this device doesnt have: leave the baseline mismatched so the pause gets announced and the ghost ends
     const stuck = ownMe && playing && !S.ghost && !S.isPlaying;
-    LIVE.last = { sig: stuck ? '' : _liveSig(), pos, at: rcv, pl: !!(S.ghost || S.isPlaying) };
+    if (S.ghost) S.ghost.docAt = Date.now() - age;
+    LIVE.last = { sig: stuck ? '' : _liveSig(), pos, at: rcv, pl: _uiPlaying() };
     LIVE.mute = stuck ? 0 : Date.now() + 700;
     _liveUiSync();
   } finally {
@@ -32829,7 +32903,7 @@ function _liveGhostTick() {
   if (!g) return;
   if (g.hb && Date.now() - g.docAt > 50000) { _liveGhostEnd(); return; }
   const t = _liveGhostPos();
-  if (g.dur && t >= g.dur - 0.05) {
+  if (g.pl && g.dur && t >= g.dur - 0.05) {
     const ov = Math.min(3, Math.max(0, g.pos + (Date.now() - g.at) / 1000 - g.dur));
     if ((g.pred | 0) < 3 && !g.noPred && _liveGhostAdvance(ov)) return;
     if (Date.now() - g.at > (g.dur - g.pos + 8) * 1000) { _liveGhostEnd(); return; }
@@ -32868,18 +32942,41 @@ function _liveGhostEnd() {
   _liveUiSync();
 }
 
-// the play button on a ghost device: turn the ghost into a normal paused restore, the normal togglePlay branch then starts it
+// "switch to this device": become the owner and carry on from the same position and play state
 function _liveTakeover() {
   const g = S.ghost;
   if (!g) return;
-  const pos = _liveGhostPos();
+  const pos = _liveGhostPos(), wasPlaying = !!g.pl;
   LIVE.floor = _liveNow();
-  LIVE.claim = Date.now();
-  LIVE.tkAt = Date.now();
-  LIVE.tkPos = pos;
+  LIVE.intent = Date.now();
+  LIVE.owner = false;
+  _liveClaim();
   S.ghost = null;
   if (S.cur) _liveShowPaused(S.cur, pos, g.dur);
+  if (wasPlaying) {
+    LIVE.tkAt = Date.now();
+    LIVE.tkPos = pos;
+    togglePlay();
+  } else {
+    updatePlayBtn();
+    _liveCheck(true);
+  }
   _liveUiSync();
+}
+
+async function _liveResync() {
+  LIVE.det = null;
+  try {
+    const r = await (await fetch('/api/live/poll?seq=-1&qh=&wait=0')).json();
+    if (r && r.doc) { LIVE.seq = r.seq; await _liveApply(r, true); }
+    else { LIVE.seq = -1; LIVE.qh = ''; }
+  } catch (e) { console.warn('[live] resync failed', e); LIVE.seq = -1; LIVE.qh = ''; }
+  _liveUiSync(true);
+}
+
+function _liveDismiss() {
+  if (LIVE.det) LIVE.det.hidden = true;
+  _liveUiSync(true);
 }
 
 function _liveGhostSeek(t) {
@@ -32976,26 +33073,23 @@ function _liveEnsureGhost(btn) {
 function _liveUiSync(force) {
   if (!LIVE.on && !force && !LIVE.uiDirty) return;
   const g = S.ghost || null;
-  const on = !!g;
-  for (const id of ['bplay', 'mob-np-bplay']) {
-    const b = document.getElementById(id);
-    if (!b) continue;
-    if (on) _liveEnsureGhost(b);
-    if (b.classList.contains('live-ghost') !== on) b.classList.toggle('live-ghost', on);
-  }
-  const locked = on && CFG.live_pb_remote === false;
+  const det = LIVE.det && !LIVE.det.hidden ? LIVE.det : null;
+  const locked = !!g && CFG.live_pb_remote === false;
   if (document.body.classList.contains('live-locked') !== locked) document.body.classList.toggle('live-locked', locked);
+  let html = '';
+  if (det) html = esc((det.pl ? 'playing on ' : 'paused on ') + det.name) + ' · out of sync<button onclick="_liveResync()">resync</button><button onclick="_liveDismiss()">dismiss</button>';
+  else if (g) html = esc((g.pl ? 'playing on ' : 'paused on ') + g.name) + '<button onclick="_liveTakeover()">switch to this device</button>';
   let el = document.getElementById('live-status');
-  if (!el && on) {
+  if (!el && html) {
     const host = document.getElementById('global-prog-status');
-    if (host) { el = document.createElement('div'); el.id = 'live-status'; host.after(el); }
+    if (host) { el = document.createElement('div'); el.id = 'live-status'; host.after(el); LIVE.ui = ''; }
   }
-  if (el) {
-    const txt = on ? 'playing on ' + g.name + ' · press play to switch here' : '';
-    if (el.textContent !== txt) el.textContent = txt;
-    if (el.classList.contains('on') !== on) el.classList.toggle('on', on);
+  if (el && LIVE.ui !== html) {
+    LIVE.ui = html;
+    el.innerHTML = html;
+    el.classList.toggle('on', !!html);
   }
-  LIVE.uiDirty = on;
+  LIVE.uiDirty = !!(g || det);
 }
 
 // ── loop ─────────────────────────────────────────────────────────────────────
@@ -33026,6 +33120,8 @@ async function _livePollLoop() {
 
 function _liveStop() {
   LIVE.on = false;
+  LIVE.det = null;
+  LIVE.owner = false;
   if (S.ghost) _liveGhostEnd();
   LIVE.last = null;
   LIVE.lastQ = '';
@@ -33041,6 +33137,7 @@ function _liveTick() {
     if (!want && LIVE.on) { _liveStop(); return; }
     if (!LIVE.on) return;
     if (!LIVE.run) _livePollLoop();
+    if (LIVE.det && CFG.live_pb_keep !== true) _liveResync();
     _liveCheck(false);
     _liveUiSync();
   } catch (e) { console.warn('[live]', e); }
@@ -33051,7 +33148,7 @@ setInterval(_liveGhostTick, 250);
 // closing the app while playing: tell the other devices it stopped (best effort)
 window.addEventListener('pagehide', () => {
   try {
-    if (!LIVE.on || !S.cur || !S.isPlaying || S.ghost) return;
+    if (!LIVE.on || !LIVE.owner || !S.cur || !S.isPlaying || S.ghost) return;
     const doc = _liveDoc('me');
     doc.pl = false;
     navigator.sendBeacon('/api/live/push', new Blob([JSON.stringify({ doc })], { type: 'application/json' }));
@@ -34255,12 +34352,12 @@ function _volRotTickInner(_skipDom) {
     if (isMobile()) {
       _volRotSpeed = 0;
       if (CFG.spiky_play_btn !== false) {
-        const spikyTarget = S.isPlaying ? 1 : 0;
+        const spikyTarget = _uiPlaying() ? 1 : 0;
         _volSpikyT += (spikyTarget - _volSpikyT) * _frameRate(VOL_SPIKY_RATE);
         // snap to target when close so volSettled can pass and RAF loop can stop
         if (Math.abs(_volSpikyT - spikyTarget) < 0.005) _volSpikyT = spikyTarget;
       } else {
-        _volSpikyT = S.isPlaying ? 1 : 0; // snap immediately, no lerp needed when spiky hidden
+        _volSpikyT = _uiPlaying() ? 1 : 0; // snap immediately, no lerp needed when spiky hidden
       }
       return;
     }
@@ -34395,7 +34492,7 @@ function _sharedAnimTick(now) {
   _barsActiveLast = barsActive;
 
   // decide whether to keep running
-  const spikySettled = (!S.isPlaying || CFG.spiky_play_btn === false)
+  const spikySettled = (!_uiPlaying() || CFG.spiky_play_btn === false)
     && _spikyRotSpeed < 0.001
     && _spikyOuterR.every((v,i) => Math.abs(v - SPIKY_BASE_OUTER) < 0.1)
     && Math.abs(_spikyInnerR - SPIKY_BASE_INNER) < 0.1
@@ -34747,7 +34844,7 @@ function _frameRate(rate) {
 // whenever playback isn't active, since settle/pause transitions need to
 // paint immediately rather than wait for the next non-skipped frame.
 function _spikyRotAdvanceOnly() {
-  if (!S.isPlaying || CFG.spiky_play_btn === false) { _spikyRotTickInner(); return; }
+  if (!_uiPlaying() || CFG.spiky_play_btn === false) { _spikyRotTickInner(); return; }
   _spikyRotTickInner(true);
 }
 function _volRotAdvanceOnly() {
@@ -45060,9 +45157,9 @@ function renderSettings() {
             ${row('sync library', 'sync play history, songs and covers', toggle('sync_library', CFG.sync_library!==false))}\
             ${row('sync settings', 'sync theme, format and other preferences', toggle('sync_settings', CFG.sync_settings!==false))}\
             ${row('live sync', 'during a manual sync, wait for the other device to move songs together', toggle('dbx_live_sync', CFG.dbx_live_sync===true))}\
-            ${row('live playback', 'keep the song, position and full queue in sync with your other devices through dropbox. the device that is not playing shows a switch here button', toggle('live_pb', CFG.live_pb===true, 'renderSettings()'))}\
+            ${row('live playback', 'keep the song, position and full queue in sync with your other devices through dropbox. controls work from any of them, the top bar lets you switch the playing device', toggle('live_pb', CFG.live_pb===true, 'renderSettings()'))}\
             ${CFG.live_pb===true ? row('remote control', 'seek, skip, shuffle and repeat on the device that is not playing control the playing one. off: they stay greyed out', toggle('live_pb_remote', CFG.live_pb_remote!==false)) : ''}\
-            ${CFG.live_pb===true ? row('auto pause other device', 'pressing play here pauses the device that was playing. off: both keep playing and stay in sync', toggle('live_pb_autopause', CFG.live_pb_autopause!==false)) : ''}\
+            ${CFG.live_pb===true ? row('stay unsynced after disconnect', 'if this device lost contact and another one took over, keep playing here and ask before resyncing', toggle('live_pb_keep', CFG.live_pb_keep===true)) : ''}\
             ${(()=>{
               if (!_IS_ANDROID_UA) return '';
               const n = window._netInfo || {};
