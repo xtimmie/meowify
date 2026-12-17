@@ -169,6 +169,10 @@ def motionui_dir():
     else:
         candidates.append(Path.home() / ".local" / "lib" / "motionui")
         candidates.append(Path.home() / ".local" / "share" / "motionui")
+    # android ota overlay: without its own motionui it uses the bundled one a level up
+    here = Path(__file__).resolve().parent
+    if here.name == 'ota':
+        candidates.append(here.parent / "motionui")
     for p in candidates:
         if all((p / f).exists() for f in _MU_REQUIRED):
             return str(p), False
