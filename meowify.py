@@ -1593,6 +1593,34 @@ def _apply_stats_redirects(c):
         _recount_stats_row(c, tid)
     return n
 
+def _stats_follow_rename(c, sid, old_title, old_artist):
+    try:
+        new = c.execute("SELECT title, artist FROM songs WHERE id=?", (sid,)).fetchone()
+        if not new:
+            return
+        oa = _canonical((old_artist or '').split(',')[0].strip())
+        ot = _canonical(old_title or '')
+        na = _canonical((new[1] or '').split(',')[0].strip())
+        nt = _canonical(new[0] or '')
+        if not ot or not nt or (oa, ot) == (na, nt):
+            return
+        if not c.execute("SELECT 1 FROM song_stats WHERE canonical_artist=? AND canonical_title=?", (oa, ot)).fetchone():
+            return
+        shared = c.execute(
+            "SELECT 1 FROM songs WHERE id!=? AND source!='downloading' AND _canonical(title)=? "
+            "AND _canonical(TRIM(SUBSTR(artist,1,CASE WHEN INSTR(artist,',')>0 THEN INSTR(artist,',')-1 ELSE LENGTH(artist) END)))=? LIMIT 1",
+            (sid, ot, oa)).fetchone()
+        if shared:
+            return
+        c.execute("DELETE FROM stats_redirects WHERE old_artist=? AND old_title=?", (na, nt))
+        c.execute("UPDATE stats_redirects SET new_artist=?, new_title=? WHERE new_artist=? AND new_title=?", (na, nt, oa, ot))
+        c.execute("INSERT OR REPLACE INTO stats_redirects (old_artist, old_title, new_artist, new_title, created_at) VALUES (?,?,?,?,?)",
+                  (oa, ot, na, nt, int(time.time())))
+        _apply_stats_redirects(c)
+        _sync_song_counts_from_stats(c)
+    except Exception as e:
+        _log_server.warning(f'[stats] rename follow failed: {e}')
+
 def _artist_alias_groups(c):
     g = {}
     for name, al in c.execute("SELECT name, aliases FROM artists").fetchall():
@@ -4523,6 +4551,7 @@ def _resolve_song_impl(sid, sync_artists=False):
             sets.append('modified_at=?'); vals += [int(time.time()), sid]
             with db() as c:
                 c.execute("UPDATE songs SET " + ', '.join(sets) + " WHERE id=?", vals)
+                _stats_follow_rename(c, sid, curv['title'], curv['artist'])
         if gdata:
             _rebuild_song_credits(sid, gdata)
         if sync_artists and sets:
@@ -16299,12 +16328,13 @@ def api_song_patch(sid):
         return jsonify({'error': 'no valid fields'}), 400
     _set_song_user_edits(sid, updates)
     with db() as c:
-        row = c.execute("SELECT id FROM songs WHERE id=?", (sid,)).fetchone()
+        row = c.execute("SELECT id, title, artist FROM songs WHERE id=?", (sid,)).fetchone()
         if not row:
             return jsonify({'error': 'not found'}), 404
         cols = ', '.join(f"{k}=?" for k in updates)
         c.execute(f"UPDATE songs SET {cols}, modified_at=? WHERE id=?",
                   (*updates.values(), int(time.time()), sid))
+        _stats_follow_rename(c, sid, row[1], row[2])
         # keep song_artists junction rows in sync whenever artist/featuring changes
         if 'artist' in updates or 'featuring_artists' in updates:
             _sa = c.execute("SELECT artist, featuring_artists FROM songs WHERE id=?", (sid,)).fetchone()
@@ -16421,8 +16451,11 @@ def api_song_details_patch(sid):
         _set_song_user_edits(sid, pins)  # snapshots the source layer first, then pins whatever really changed
     if upd:
         with db() as c:
+            _old = c.execute("SELECT title, artist FROM songs WHERE id=?", (sid,)).fetchone()
             c.execute("UPDATE songs SET " + ', '.join(f"{k}=?" for k in upd) + ", modified_at=? WHERE id=?",
                       (*upd.values(), now, sid))
+            if _old:
+                _stats_follow_rename(c, sid, _old[0], _old[1])
             if 'artist' in upd or 'featuring_artists' in upd:
                 _sa = c.execute("SELECT artist, featuring_artists FROM songs WHERE id=?", (sid,)).fetchone()
                 _upsert_song_artists(c, sid, _sa[0] or '', _sa[1] or '')
