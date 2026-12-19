@@ -19841,6 +19841,8 @@ body:has(#modal-overlay.open):has(#ctx.on) .mob-sheet-backdrop{z-index:1990!impo
 }
 .mob-sort-btn svg { flex-shrink: 0; }
 #app:not(.mobile) #sel-mode-wrap{display:none}
+#sort-btn-wrap{display:none;position:relative}
+#app.mobile:has(#lib-subnav[data-sort="1"]) #sort-btn-wrap{display:block}
 #sel-mode-btn svg{translate:-.4px .2px} /* optical centering: the tick overshoots the checkbox to the top right */
 #sel-mode-btn{position:relative}
 #sel-mode-btn svg,#dl-panel-btn svg{width:16px;height:16px}
@@ -20129,6 +20131,11 @@ body.select-mode #app:not(.mobile) #vc .sel-reorderable :is(.song-row-mobile,.so
       </div>
       <div class="topbar-acts" id="tacts"></div>
       <div class="topbar-acts">
+        <div id="sort-btn-wrap">
+        <button id="sort-btn" class="cbtn mu-ripple" title="sort" onclick="openSortDrawer()">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="9" y1="18" x2="15" y2="18"/></svg>
+        </button>
+        </div>
         <div id="sel-mode-wrap" style="position:relative">
         <button id="sel-mode-btn" class="cbtn mu-ripple" title="select" onclick="toggleSelectMode()">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><path d="M15 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-5"/><path d="M8.5 11.5L12 15l9-10"/></svg>
@@ -26500,7 +26507,7 @@ const _libCollator = new Intl.Collator();
 const _LIB_TABS = [['songs', 'songs'], ['albums', 'albums'], ['artists', 'artists']];
 
 function _libTabsHtml() {
-  return `<div id="lib-tabs" style="margin-bottom:12px"><div class="tabs">` +
+  return `<div id="lib-tabs" class="tabs-bar" style="margin-bottom:12px"><div class="tabs">` +
     _LIB_TABS.map(([id, label]) => `<button class="tab${S.libTab === id ? ' active' : ''}" data-lib="${id}" onclick="_libTabPick('${id}')">${label}</button>`).join('') +
     `</div></div>`;
 }
@@ -26510,8 +26517,6 @@ function _libTabsSync(tab) {
   const btn = document.querySelector(`#lib-tabs .tab[data-lib="${tab}"]`);
   if (!btn || btn.classList.contains('active')) return;
   btn.parentElement.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === btn));
-  const ind = btn.parentElement.querySelector('.tab-indicator');
-  if (ind) { ind.style.left = btn.offsetLeft + 'px'; ind.style.width = btn.offsetWidth + 'px'; }
 }
 
 function _libTabPick(tab) {
@@ -26528,16 +26533,7 @@ function renderLibrary(){
   const _beta = !!CFG.library_home;
   if (!_beta && S.libTab === 'home') S.libTab = 'songs';
   const vc=document.getElementById('vc');
-  const _sortFields=[['added_at','Date'],['title','Title'],['artist','Artist'],['play_count','Plays'],['duration','Duration']];
-  const _curSortLabel = (_sortFields.find(([f])=>f===S.libSort)||_sortFields[0])[1];
-  const _curDirSymbol = S.libSortDir==='asc' ? '↑' : '↓';
-  const _sortBtn = isMobile() && (S.libTab==='songs' || (S.libTab==='home' && S.libSearch.trim()))
-    ? `<span style="margin-left:auto"></span>
-      <button id="lib-sort-btn" class="mob-sort-btn mu-ripple" onclick="openSortDrawer()">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="9" y1="18" x2="15" y2="18"/></svg>
-        <span id="lib-sort-label">${S.libSearch.trim() ? 'relevance' : esc(_curSortLabel) + ' ' + _curDirSymbol}</span>
-      </button>`
-    : '';
+  const _showSort = isMobile() && (S.libTab==='songs' || (S.libTab==='home' && S.libSearch.trim()));
   const tab = S.libTab === 'home' && S.libSearch.trim() ? 'songs' : S.libTab;
   if (S.view === 'library') document.getElementById('vtitle').textContent = { songs: 'all songs', albums: 'albums', artists: 'artists' }[S.libTab] || 'library';
   const _existingSubnav = document.getElementById('lib-subnav');
@@ -26546,15 +26542,14 @@ function renderLibrary(){
     S._lastLibIds = ''; S._lastAlbumIds = '';
     if (S.selectMode && tab !== 'songs') _setSelectMode(false);
     _hmEditing = false;
-    const _html = `<div class="subnav" id="lib-subnav" data-tab="${tab}"${_sortBtn ? '' : ' style="display:none"'}>${_sortBtn}</div><div id="lib-content"></div>`;
+    const _html = `<div class="subnav" id="lib-subnav" data-tab="${tab}" style="display:none"></div><div id="lib-content"></div>`;
     // keep the tab bar in the dom so its indicator can slide
     const _bar = !_beta && document.getElementById('lib-tabs');
     if (_bar) { while (_bar.nextSibling) _bar.nextSibling.remove(); _bar.insertAdjacentHTML('afterend', _html); }
     else vc.innerHTML = (_beta ? '' : _libTabsHtml()) + _html;
-  } else {
-    const lbl = document.getElementById('lib-sort-label');
-    if (lbl) lbl.textContent = `${_curSortLabel} ${_curDirSymbol}`;
   }
+  const _sn = document.getElementById('lib-subnav');
+  if (_sn) _sn.dataset.sort = _showSort ? '1' : '0';
   if (!_beta) _libTabsSync(tab);
   const _lc = document.getElementById('lib-content');
   if (tab === 'home') { renderLibHome(_lc); return; }
