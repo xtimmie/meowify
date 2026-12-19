@@ -26507,7 +26507,7 @@ const _libCollator = new Intl.Collator();
 const _LIB_TABS = [['songs', 'songs'], ['albums', 'albums'], ['artists', 'artists']];
 
 function _libTabsHtml() {
-  return `<div id="lib-tabs" class="tabs-bar" style="margin-bottom:12px"><div class="tabs">` +
+  return `<div id="lib-tabs" class="tabs-bar"><div class="tabs">` +
     _LIB_TABS.map(([id, label]) => `<button class="tab${S.libTab === id ? ' active' : ''}" data-lib="${id}" onclick="_libTabPick('${id}')">${label}</button>`).join('') +
     `</div></div>`;
 }
