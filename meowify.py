@@ -1496,6 +1496,23 @@ def init_db():
                 )
             """)
 
+        if 'inactive' not in [r[1] for r in c.execute("PRAGMA table_info(play_events)").fetchall()]:
+            c.execute("ALTER TABLE play_events ADD COLUMN inactive INTEGER")
+        _PE_INACTIVE[0] = True
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS split_shelf (
+                id TEXT PRIMARY KEY,
+                orig_id TEXT,
+                orig_sync_id TEXT,
+                file_path TEXT,
+                chapter_sync_ids TEXT,
+                data TEXT,
+                created_at INTEGER,
+                undone_at INTEGER,
+                device_id TEXT
+            )
+        """)
+
         # queue_skip: song stays visible in library but is skipped when library is queued
         _qs_cols = [r[1] for r in c.execute("PRAGMA table_info(songs)").fetchall()]
         if 'queue_skip' not in _qs_cols:
@@ -1548,8 +1565,11 @@ def init_db():
 # ── song stats (persistent across deletes/re-adds) ────────────────────────────
 _REAL_PLAY_MIN_MS = 10000
 
+_PE_INACTIVE = [False]
+
 def _play_sql(a=''):
-    return (f"CASE WHEN {a}source='spotify' THEN COALESCE({a}ms_played,0)>={_REAL_PLAY_MIN_MS} "
+    off = f"WHEN COALESCE({a}inactive,0)=1 THEN 0 " if _PE_INACTIVE[0] else ''
+    return (f"CASE {off}WHEN {a}source='spotify' THEN COALESCE({a}ms_played,0)>={_REAL_PLAY_MIN_MS} "
             f"ELSE COALESCE({a}skipped,0)=0 END")
 
 def _recount_stats_row(c, ssid):
@@ -6809,11 +6829,11 @@ def _num(v):
     return f if f == f and f >= 0 else None
 
 def _file_in_use(fp, conn=None):
-    q = "SELECT 1 FROM songs WHERE file_path=? LIMIT 1"
+    q = "SELECT 1 FROM songs WHERE file_path=? UNION ALL SELECT 1 FROM split_shelf WHERE file_path=? AND undone_at IS NULL LIMIT 1"
     if conn is not None:
-        return conn.execute(q, (fp,)).fetchone() is not None
+        return conn.execute(q, (fp, fp)).fetchone() is not None
     with db() as c:
-        return c.execute(q, (fp,)).fetchone() is not None
+        return c.execute(q, (fp, fp)).fetchone() is not None
 
 def _song_segs(seg_json, ts, te):
     # kept ranges from a songs row, an end of None = to the end of the file, None = the whole file
@@ -7048,9 +7068,10 @@ def api_song_edit_get(sid):
     segs = _norm_segs(_song_segs(row[1], row[2], row[3]), full)
     with db() as c:
         sibs = _file_siblings(c, row[0], full)
+        _sp = _split_find(c, sid)
     return jsonify({'full_duration': full, 'segments': segs, 'chapters': _load_chapters(row[4]),
                     'siblings': sibs if len(sibs) > 1 and any(s['id'] == sid for s in sibs) else [],
-                    'ffmpeg': bool(shutil.which('ffmpeg'))})
+                    'ffmpeg': bool(shutil.which('ffmpeg')), 'split': _sp})
 
 @app.route('/api/songs/<sid>/chapters', methods=['PUT'])
 def api_song_chapters_put(sid):
@@ -7134,6 +7155,287 @@ def api_song_cuts(sid):
     _trim_reanalyze(sid)
     return jsonify({'ok': True, 'duration': new_full, 'full_duration': new_full, 'segments': [[0.0, new_full]], 'chapters': chs})
 
+_SPLIT_REL = ('song_source', 'song_genius', 'song_credits', 'song_artists', 'lyrics', 'lyrics_genius', 'lyrics_manual', 'lyrics_pref')
+
+def _split_json(o):
+    import base64
+    if isinstance(o, (bytes, bytearray)):
+        return {'__b64': base64.b64encode(bytes(o)).decode()}
+    raise TypeError(type(o).__name__)
+
+def _split_unjson(d):
+    import base64
+    if len(d) == 1 and '__b64' in d:
+        return base64.b64decode(d['__b64'])
+    return d
+
+def _split_snapshot(c, sid):
+    cur = c.execute("SELECT * FROM songs WHERE id=?", (sid,))
+    cols = [d[0] for d in cur.description]
+    row = cur.fetchone()
+    if not row:
+        return None
+    snap = {'song': dict(zip(cols, tuple(row))), 'rel': {}, 'album_tracks': [], 'playlists': []}
+    for t in _SPLIT_REL:
+        try:
+            cur = c.execute(f"SELECT * FROM {t} WHERE song_id=?", (sid,))
+            tc = [d[0] for d in cur.description]
+            rows = [list(r) for r in cur.fetchall()]
+            if rows:
+                snap['rel'][t] = {'cols': tc, 'rows': rows}
+        except Exception:
+            pass
+    snap['album_tracks'] = [r[0] for r in c.execute("SELECT id FROM album_tracks WHERE song_id=?", (sid,)).fetchall()]
+    snap['playlists'] = [[r[0], r[1]] for r in c.execute("SELECT playlist_id, position FROM playlist_songs WHERE song_id=?", (sid,)).fetchall()]
+    return snap
+
+def _split_commit_shelf(c, sid, snap, chapter_ids, now, split_id=None, ch_sync=None, orig_sync_id=None, record=True):
+    if ch_sync is None:
+        ch_sync = []
+        for cid in chapter_ids:
+            r = c.execute("SELECT sync_id FROM songs WHERE id=?", (cid,)).fetchone()
+            if r and r[0]:
+                ch_sync.append(r[0])
+    song = snap['song'] if snap else {}
+    split_id = split_id or str(uuid.uuid4())
+    osync = song.get('sync_id') or orig_sync_id
+    c.execute("INSERT INTO split_shelf (id, orig_id, orig_sync_id, file_path, chapter_sync_ids, data, created_at, undone_at, device_id) "
+              "VALUES (?,?,?,?,?,?,?,NULL,?)",
+              (split_id, song.get('id'), osync, song.get('file_path'), json.dumps(ch_sync),
+               json.dumps(snap, default=_split_json) if snap else None, now, _dbx_get_device_id()))
+    if sid:
+        c.execute("DELETE FROM songs WHERE id=?", (sid,))
+        c.execute("UPDATE album_tracks SET song_id=NULL WHERE song_id=?", (sid,))
+    if record and osync:
+        _record_sync_action('song_split', osync, payload={'split_id': split_id, 'chapters': ch_sync}, conn=c)
+    return split_id
+
+def _split_find(c, sid):
+    r = c.execute("SELECT file_path, sync_id FROM songs WHERE id=?", (sid,)).fetchone()
+    if not r:
+        return None
+    for s in c.execute("SELECT id, file_path, chapter_sync_ids, data, created_at FROM split_shelf WHERE undone_at IS NULL ORDER BY created_at DESC").fetchall():
+        try:
+            chs = json.loads(s[2] or '[]')
+        except Exception:
+            chs = []
+        if (r[1] and r[1] in chs) or (r[0] and s[1] and r[0] == s[1]):
+            title = ''
+            try:
+                title = (json.loads(s[3], object_hook=_split_unjson).get('song') or {}).get('title') or ''
+            except Exception:
+                pass
+            return {'id': s[0], 'title': title, 'created_at': s[4]}
+    return None
+
+def _split_chapter_ids(c, orig_id, file_path, ch_sync):
+    ids = []
+    if ch_sync:
+        q = ','.join('?' * len(ch_sync))
+        ids += [r[0] for r in c.execute(f"SELECT id FROM songs WHERE sync_id IN ({q})", ch_sync).fetchall()]
+    if file_path:
+        for r in c.execute("SELECT id FROM songs WHERE file_path=? AND id!=? AND (segments IS NOT NULL OR trim_start IS NOT NULL OR trim_end IS NOT NULL)",
+                           (file_path, orig_id or '')).fetchall():
+            if r[0] not in ids:
+                ids.append(r[0])
+    return [i for i in ids if i != orig_id]
+
+def _split_restore(c, split_id, now):
+    s = c.execute("SELECT orig_id, orig_sync_id, file_path, chapter_sync_ids, data, created_at FROM split_shelf WHERE id=? AND undone_at IS NULL", (split_id,)).fetchone()
+    if not s:
+        return None
+    try:
+        ch_sync = json.loads(s[3] or '[]')
+    except Exception:
+        ch_sync = []
+    snap = None
+    if s[4]:
+        try:
+            snap = json.loads(s[4], object_hook=_split_unjson)
+        except Exception:
+            snap = None
+    ids = _split_chapter_ids(c, s[0], s[2], ch_sync)
+    c.execute("UPDATE split_shelf SET undone_at=? WHERE id=?", (now, split_id))
+    out = {'orig_id': s[0], 'orig_sync_id': s[1], 'chapter_ids': ids, 'created_at': s[5], 'restored': False}
+    if not snap:
+        return out
+    song = dict(snap['song'])
+    if not c.execute("SELECT 1 FROM songs WHERE id=?", (song['id'],)).fetchone():
+        song['modified_at'] = now
+        cols = list(song)
+        c.execute(f"INSERT INTO songs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", [song[k] for k in cols])
+    out['restored'] = True
+    for t, d in (snap.get('rel') or {}).items():
+        cols = d['cols']
+        for row in d['rows']:
+            try:
+                c.execute(f"INSERT OR REPLACE INTO {t} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", row)
+            except Exception as e:
+                _log_server.warning(f'[split] restore {t} row failed: {e}')
+    for aid in snap.get('album_tracks') or []:
+        c.execute("UPDATE album_tracks SET song_id=? WHERE id=? AND song_id IS NULL", (song['id'], aid))
+    if ids:
+        q = ','.join('?' * len(ids))
+        for pid, pos in snap.get('playlists') or []:
+            if not c.execute("SELECT 1 FROM playlists WHERE id=?", (pid,)).fetchone():
+                continue
+            pr = [r[0] for r in c.execute(f"SELECT position FROM playlist_songs WHERE playlist_id=? AND song_id IN ({q}) ORDER BY position", (pid, *ids)).fetchall()]
+            if not pr:
+                continue
+            c.execute(f"DELETE FROM playlist_songs WHERE playlist_id=? AND song_id IN ({q})", (pid, *ids))
+            c.execute("UPDATE playlist_songs SET position=position-? WHERE playlist_id=? AND position>?", (len(pr) - 1, pid, pr[-1]))
+            c.execute("INSERT OR IGNORE INTO playlist_songs (playlist_id, song_id, position) VALUES (?,?,?)", (pid, song['id'], pr[0]))
+    return out
+
+def _split_fold_stats(c, split_id, o_title, o_artist, chapters, since):
+    ch_sids = []
+    for title, artist in chapters:
+        ca = _canonical((artist or '').split(',')[0].strip())
+        ct = _canonical(title or '')
+        if not ct:
+            continue
+        for r in c.execute("SELECT id FROM song_stats WHERE canonical_artist=? AND canonical_title=?", (ca, ct)).fetchall():
+            if r[0] not in ch_sids:
+                ch_sids.append(r[0])
+    per = []
+    for ssid in ch_sids:
+        evs = c.execute(
+            "SELECT id, timestamp, source, ms_played, reason_start, shuffle, offline, shuffle_mode, device_id FROM play_events "
+            f"WHERE song_stats_id=? AND timestamp>=? AND COALESCE(inactive,0)=0 AND {_play_sql()} ORDER BY timestamp",
+            (ssid, since)).fetchall()
+        if evs:
+            per.append([tuple(e) for e in evs])
+    groups = max((len(p) for p in per), default=0)
+    if not groups:
+        return 0
+    oa = _canonical((o_artist or '').split(',')[0].strip())
+    ot = _canonical(o_title or '')
+    t = c.execute("SELECT id FROM song_stats WHERE canonical_artist=? AND canonical_title=? ORDER BY play_count DESC LIMIT 1", (oa, ot)).fetchone()
+    if not t:
+        t = _stats_fuzzy_match(c, o_artist, o_title)
+        if t and t[0] in ch_sids:
+            t = None
+    if t:
+        tid = t[0]
+    else:
+        tid = str(uuid.uuid4())
+        c.execute("INSERT INTO song_stats (id, canonical_artist, canonical_title, play_count) VALUES (?,?,?,0)", (tid, oa, ot))
+    used = []
+    for k in range(groups):
+        g = [p[k] for p in per if len(p) > k]
+        last = max(g, key=lambda e: e[1])
+        first = min(g, key=lambda e: e[1])
+        ms = sum(e[3] for e in g) if all(e[3] is not None for e in g) else None
+        eid = str(uuid.uuid5(uuid.NAMESPACE_URL, 'meowify-split|' + split_id + '|' + '|'.join(sorted(e[0] for e in g))))
+        ts = last[1]
+        while c.execute("SELECT 1 FROM play_events WHERE song_stats_id=? AND timestamp=? AND source='meowify' AND id!=?", (tid, ts, eid)).fetchone():
+            ts += 1
+        c.execute("INSERT OR IGNORE INTO play_events (id, song_stats_id, timestamp, source, ms_played, skipped, reason_end, reason_start, shuffle, offline, shuffle_mode, device_id) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (eid, tid, ts, 'meowify', ms, 0, 'trackdone', first[4], last[5], last[6], last[7], last[8]))
+        used += [e[0] for e in g]
+    for i in range(0, len(used), 500):
+        part = used[i:i + 500]
+        c.execute(f"UPDATE play_events SET inactive=1 WHERE id IN ({','.join('?' * len(part))})", part)
+    for ssid in ch_sids + [tid]:
+        _recount_stats_row(c, ssid)
+    _sync_song_counts_from_stats(c)
+    return groups
+
+def _split_undo_local(split_id):
+    now = int(time.time())
+    folded = 0
+    with db() as c:
+        res = _split_restore(c, split_id, now)
+        if not res:
+            return None
+        if res['restored'] and res['chapter_ids']:
+            q = ','.join('?' * len(res['chapter_ids']))
+            chs = [(r[0], r[1]) for r in c.execute(f"SELECT title, artist FROM songs WHERE id IN ({q})", res['chapter_ids']).fetchall()]
+            o = c.execute("SELECT title, artist FROM songs WHERE id=?", (res['orig_id'],)).fetchone()
+            if o:
+                c.execute("SAVEPOINT split_fold")
+                try:
+                    folded = _split_fold_stats(c, split_id, o[0], o[1], chs, res['created_at'] or 0)
+                    c.execute("RELEASE split_fold")
+                except Exception as e:
+                    c.execute("ROLLBACK TO split_fold")
+                    c.execute("RELEASE split_fold")
+                    folded = 0
+                    _log_server.warning(f'[split] stats fold failed: {e}')
+        if res['orig_sync_id']:
+            _record_sync_action('song_unsplit', res['orig_sync_id'], payload={'split_id': split_id}, conn=c)
+    removed = []
+    for cid in res['chapter_ids']:
+        try:
+            api_del_song(cid)
+            removed.append(cid)
+        except Exception as e:
+            _log_server.warning(f'[split] removing chapter {cid} failed: {e}')
+    res['removed'] = removed
+    res['folded'] = folded
+    return res
+
+def _dbx_apply_split(c, orig_sync_id, payload):
+    try:
+        pl = json.loads(payload) if isinstance(payload, str) else (payload or {})
+    except Exception:
+        return
+    split_id = pl.get('split_id')
+    if not split_id or c.execute("SELECT 1 FROM split_shelf WHERE id=?", (split_id,)).fetchone():
+        return
+    row = c.execute("SELECT id FROM songs WHERE sync_id=?", (orig_sync_id,)).fetchone()
+    snap = _split_snapshot(c, row[0]) if row else None
+    _split_commit_shelf(c, row[0] if row else None, snap, [], int(_time.time()), split_id=split_id,
+                        ch_sync=pl.get('chapters') or [], orig_sync_id=orig_sync_id, record=False)
+
+def _dbx_apply_unsplit(c, payload):
+    try:
+        pl = json.loads(payload) if isinstance(payload, str) else (payload or {})
+    except Exception:
+        return
+    if not pl.get('split_id'):
+        return
+    res = _split_restore(c, pl['split_id'], int(_time.time()))
+    if not res:
+        return
+    for cid in res['chapter_ids']:
+        r = c.execute("SELECT sync_id FROM songs WHERE id=?", (cid,)).fetchone()
+        if r and r[0]:
+            _dbx_apply_song_delete(c, r[0])
+
+@app.route('/api/songs/<sid>/unsplit', methods=['POST'])
+def api_song_unsplit(sid):
+    with db() as c:
+        sp = _split_find(c, sid)
+    if not sp:
+        return jsonify({'error': 'this song is not part of a split that can be undone'}), 404
+    return _split_undo_response(sp['id'])
+
+@app.route('/api/splits/<split_id>/undo', methods=['POST'])
+def api_split_undo(split_id):
+    return _split_undo_response(split_id)
+
+def _split_undo_response(split_id):
+    res = _split_undo_local(split_id)
+    if not res:
+        return jsonify({'error': 'that split is already undone'}), 409
+    return jsonify({'ok': True, 'restored': res['orig_id'] if res['restored'] else None,
+                    'removed': res['removed'], 'folded': res['folded']})
+
+@app.route('/api/splits', methods=['GET'])
+def api_splits_list():
+    out = []
+    with db() as c:
+        for r in c.execute("SELECT id, orig_id, data, created_at FROM split_shelf WHERE undone_at IS NULL ORDER BY created_at DESC").fetchall():
+            title = ''
+            try:
+                title = (json.loads(r[2], object_hook=_split_unjson).get('song') or {}).get('title') or ''
+            except Exception:
+                pass
+            out.append({'id': r[0], 'orig_id': r[1], 'title': title, 'created_at': r[3]})
+    return jsonify(out)
+
 @app.route('/api/songs/<sid>/split-chapters', methods=['POST'])
 def api_song_split_chapters(sid):
     # {chapters: [{t, title, artist?}] in playback time, mode, album_title, artist, keep_original}
@@ -7141,7 +7443,8 @@ def api_song_split_chapters(sid):
     # place in playlists, inherit its date added and get its plays spread over them by how far each play got
     data = request.json or {}
     mode = 'burn' if data.get('mode') == 'burn' else 'virtual'
-    keep_original = bool(data.get('keep_original', False))
+    hide_original = bool(data.get('hide_original', False))
+    keep_original = bool(data.get('keep_original', False)) or hide_original
     with db() as c:
         src = c.execute("SELECT file_path, cover_path, artist, title, segments, trim_start, trim_end, added_at FROM songs WHERE id=?", (sid,)).fetchone()
     if not src or not src[0] or not os.path.exists(src[0]):
@@ -7199,7 +7502,7 @@ def api_song_split_chapters(sid):
             except Exception as ex:
                 return jsonify({'error': str(ex)}), 500
     now = int(time.time())
-    added = now if keep_original else (src[7] or now)
+    added = now if (keep_original and not hide_original) else (src[7] or now)
     album_id = data.get('album_id') or str(uuid.uuid4())
     with db() as c:
         if not c.execute("SELECT 1 FROM albums WHERE id=?", (album_id,)).fetchone():
@@ -7225,17 +7528,20 @@ def api_song_split_chapters(sid):
             except Exception:
                 pass
             _record_sync_action('song_set_album', sync_id, target2=album_id, conn=c)
-        if keep_original:
+        if keep_original and not hide_original:
             c.execute("UPDATE songs SET chapters=?, modified_at=? WHERE id=?",
                       (json.dumps([{'t': round(ch['t'], 6), 'title': ch['title']} for ch in chs]), now, sid))
         else:
             # the chapters take the long song's place in every playlist
             n = len(parts)
+            _snap = _split_snapshot(c, sid) if hide_original else None
             for pid, pos in c.execute("SELECT playlist_id, position FROM playlist_songs WHERE song_id=?", (sid,)).fetchall():
                 c.execute("UPDATE playlist_songs SET position=position+? WHERE playlist_id=? AND position>?", (n - 1, pid, pos))
                 c.execute("DELETE FROM playlist_songs WHERE playlist_id=? AND song_id=?", (pid, sid))
                 for k, p in enumerate(parts):
                     c.execute("INSERT INTO playlist_songs (playlist_id, song_id, position) VALUES (?,?,?)", (pid, p['id'], pos + k))
+        if hide_original:
+            _split_commit_shelf(c, sid, _snap, [p['id'] for p in parts], now)
     if not keep_original:
         try:
             _split_transfer_stats(src[2] or '', src[3] or '', parts)
@@ -7249,7 +7555,7 @@ def api_song_split_chapters(sid):
             pass
         _trim_reanalyze(p['id'])
     return jsonify({'ok': True, 'album_id': album_id, 'song_ids': [p['id'] for p in parts],
-                    'replaced': None if keep_original else sid})
+                    'replaced': None if (keep_original and not hide_original) else sid})
 
 def _split_transfer_stats(artist, title, parts):
     # a play of the long song only says how long it ran (ms_played), not where, so each play is read as listened
@@ -7358,8 +7664,11 @@ def api_song_file_chapters(sid):
             sj, ts, te = _seg_cols(rngs, full)
             ttl = ch['title'] or f'{row[2] or "chapter"} {i + 1}'
             if ch['id']:
+                _old = c.execute("SELECT title, artist FROM songs WHERE id=?", (ch['id'],)).fetchone()
                 c.execute("UPDATE songs SET title=?, track_num=?, duration=?, segments=?, trim_start=?, trim_end=?, loudness_lufs=NULL, modified_at=? WHERE id=?",
                           (ttl, i + 1, dur, sj, ts, te, now, ch['id']))
+                if _old:
+                    _stats_follow_rename(c, ch['id'], _old[0], _old[1])
                 c.execute("UPDATE album_tracks SET title=?, track_num=? WHERE song_id=?", (ttl, i + 1, ch['id']))
             else:
                 ch['id'] = str(uuid.uuid4())
@@ -10528,7 +10837,7 @@ _dbx_synced = {'remote': None, 'stamp': None}
 _dbx_remote_schema = [0]
 _dbx_schema_warned = [False]
 _dbx_deferred_seen = set()
-_DBX_KNOWN_ACTIONS = frozenset(('song_delete', 'song_unlink_album', 'song_set_album', 'album_delete', 'artist_delete', 'pl_delete', 'pl_add', 'pl_remove', 'pref_reset', 'mv_delete', 'lyrics_delete'))
+_DBX_KNOWN_ACTIONS = frozenset(('song_delete', 'song_unlink_album', 'song_set_album', 'album_delete', 'artist_delete', 'pl_delete', 'pl_add', 'pl_remove', 'pref_reset', 'mv_delete', 'lyrics_delete', 'song_split', 'song_unsplit'))
 
 def _dbx_schema_ahead():
     return bool(CFG.get('dbx_schema_guard', True)) and _dbx_remote_schema[0] > _SCHEMA_VERSION
@@ -11427,10 +11736,13 @@ def _dbx_merge_db(local_path, remote_path):
                     else:
                         deleted_ts = {}
                     src_idx = cols.index('source') if 'source' in cols else None
+                    shelved = {r[0] for r in c.execute("SELECT orig_sync_id FROM split_shelf WHERE undone_at IS NULL AND orig_sync_id IS NOT NULL").fetchall()}
                     _batched_rows = []
                     for row in rows:
                         row = list(row)
                         if src_idx is not None and row[src_idx] == 'downloading' and (fp_idx is None or not row[fp_idx]):
+                            continue
+                        if syncid_idx is not None and row[syncid_idx] in shelved:
                             continue
                         if syncid_idx is not None and row[syncid_idx] in deleted_ts:
                             row_modat = row[modat_idx] if modat_idx is not None else None
@@ -11718,6 +12030,13 @@ def _dbx_merge_db(local_path, remote_path):
                             "UPDATE play_events SET device_id=? WHERE song_stats_id=? AND timestamp=? AND source=? AND device_id IS NULL",
                             [(r[_di], r[_si], r[_ti], r[_oi]) for r in rows if r[_di]]
                         )
+                    if tbl == 'play_events' and 'inactive' in cols:
+                        _ai = cols.index('inactive')
+                        _ii = cols.index('id')
+                        c.executemany(
+                            "UPDATE play_events SET inactive=1 WHERE id=? AND COALESCE(inactive,0)=0",
+                            [(r[_ii],) for r in rows if r[_ai]]
+                        )
             _apply_stats_redirects(c)
             # recompute denormalized counters from the now-merged play_events
             c.execute(f"""
@@ -11979,6 +12298,10 @@ def _dbx_apply_actions(c, actions):
                 c.execute("UPDATE songs SET mv_video_id=NULL, mv_url=NULL, mv_offset=NULL WHERE sync_id=?", (target,))
             elif kind == 'lyrics_delete':
                 c.execute("DELETE FROM lyrics WHERE song_id=(SELECT id FROM songs WHERE sync_id=?)", (target,))
+            elif kind == 'song_split':
+                _dbx_apply_split(c, target, act.get('payload'))
+            elif kind == 'song_unsplit':
+                _dbx_apply_unsplit(c, act.get('payload'))
         except Exception as e:
             _log_dbx.warning(f'[dbx actions] apply {kind} failed: {e}')
 
@@ -39818,7 +40141,7 @@ function _seStart(song, info) {
     chs: file ? sibs.map(s => ({t: +s.start, title: s.title || '', prod: '', id: s.id}))
               : (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})),
     chSaved: '', v0: 0, v1: +info.full_duration, raf: 0, arm: null, wf: null,
-    gone: new Set(), replace: null,
+    gone: new Set(), replace: null, split: info.split || null,
     snap: {queue: S.queue, qi: S.qi, cur: S.cur, af: S._qActiveFrom || 0, pos, playing: S.isPlaying},
   };
   se.chSaved = _seChSig();
@@ -39929,7 +40252,7 @@ function _seFoot() {
   if (!el) return;
   const b = (lab, fn, id, cls) => `<button class="btn ${cls || 'btn-out'} mu-ripple"${id ? ` id="${id}"` : ''} onclick="${fn}">${lab}</button>`;
   if (se.mode === 'file') {
-    el.innerHTML = `<div class="se-card"><div class="se-card-h">chapters of this file</div>
+    el.innerHTML = _seUndoCard(b) + `<div class="se-card"><div class="se-card-h">chapters of this file</div>
       <div class="se-hint">each chapter is its own song in your library. moving a boundary changes both songs next to it, a removed chapter deletes its song, a new one adds a song</div>
       <div id="se-chlist"></div>
       <textarea class="inp" id="se-paste" spellcheck="false" placeholder="paste timestamps, eg&#10;0:00 1. New Image prod m8i&#10;2:01 2. Roach prod m8i"></textarea>
@@ -39938,7 +40261,7 @@ function _seFoot() {
     return;
   }
   if (se.mode === 'cut') {
-    el.innerHTML = `<div class="se-card"><div class="se-card-h">apply</div>
+    el.innerHTML = _seUndoCard(b) + `<div class="se-card"><div class="se-card-h">apply</div>
       <div class="se-hint">keep file stores the ranges and plays them joined, nothing is lost. burn rewrites the file${se.segs.length > 1 ? ' (several ranges become flac)' : ''}</div>
       <div class="se-acts">${b('apply (keep file)', "_seApplyCuts('virtual')", '', 'btn-fill')}${b('burn into file', "_seApplyCuts('burn')", 'se-burn')}${b('reset', '_seReset()')}</div></div>`;
     return;
@@ -39951,6 +40274,7 @@ function _seFoot() {
     <div class="se-card"><div class="se-card-h">split into album</div>
       <div class="se-row"><input class="inp" id="se-alb" value="${esc(s.album || s.title || '')}" placeholder="album title" autocomplete="off"><input class="inp" id="se-art" value="${esc(s.artist || '')}" placeholder="artist" autocomplete="off"></div>
       <label class="se-hint se-chk"><input type="checkbox" id="se-keep"> keep the long song too (with chapters)</label>
+      <label class="se-hint se-chk"><input type="checkbox" id="se-hide"> hide the long song instead, undo split brings it back untouched</label>
       <div class="se-acts">${b('split (keep file)', "_seSplit('virtual')", 'se-sv')}${b('split into separate files', "_seSplit('burn')", 'se-sb')}</div></div>`;
   _seChList();
 }
@@ -40174,6 +40498,25 @@ async function _seSaveFile() {
   await _seReload(pos, was);
   _seMount();
 }
+function _seUndoCard(b) {
+  const sp = S.se && S.se.split;
+  if (!sp) return '';
+  return `<div class="se-card"><div class="se-card-h">undo split</div><div class="se-hint">brings back ${esc(sp.title || 'the long song')} with all its metadata and stats, removes these chapter songs and folds their plays into it</div><div class="se-acts">${b('undo split', '_seUnsplit()', 'se-unsplit')}</div></div>`;
+}
+async function _seUnsplit() {
+  const se = S.se;
+  if (!se || !se.split) return;
+  if (!_seArm('se-unsplit', 'click again to undo the split')) return;
+  const r = await _seCall('POST', `/api/songs/${se.sid}/unsplit`, {});
+  if (!r || S.se !== se) return;
+  for (const id of (r.removed || [])) se.gone.add(id);
+  if (r.restored) se.sid = r.restored;
+  se.split = null;
+  await _seRefresh([r.restored].concat(r.removed || []).filter(Boolean));
+  if (S.se !== se) return;
+  _showSyncToast(`split undone, ${r.folded || 0} plays folded back`);
+  NAV.back();
+}
 async function _seSplit(mode) {
   const se = S.se, chs = se.chs.filter(c => c.t < _seAxis() - 0.05);
   if (chs.length < 2) { _showSyncToast('need at least 2 chapters'); return; }
@@ -40183,7 +40526,8 @@ async function _seSplit(mode) {
     chapters: chs.map(c => ({t: c.t, title: c.title})),
     album_title: (document.getElementById('se-alb') || {}).value || '',
     artist: (document.getElementById('se-art') || {}).value || '',
-    keep_original: !!(document.getElementById('se-keep') || {}).checked,
+    keep_original: !!(document.getElementById('se-keep') || {}).checked || !!(document.getElementById('se-hide') || {}).checked,
+    hide_original: !!(document.getElementById('se-hide') || {}).checked,
   });
   if (!r || S.se !== se) return;
   se.chSaved = _seChSig(); se.segs = _seSaved();
