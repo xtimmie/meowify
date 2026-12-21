@@ -7742,6 +7742,249 @@ def api_song_peaks(sid):
         return jsonify({'error': str(e)}), 500
     return jsonify({'rate': 200, 'peaks': base64.b64encode(data).decode()})
 
+_beat_lock = threading.Lock()
+
+_BEAT_SR = 22050
+_BEAT_ALGO = 'b1'
+
+def _beat_chunks(path, sr=_BEAT_SR, secs=10):
+    """mono float32 chunks at sr, miniaudio first and ffmpeg for the formats it cannot decode"""
+    np = _import_numpy()
+    n = sr * secs
+    try:
+        ma = _import_miniaudio()
+    except ImportError:
+        ma = None
+    started = False
+    if ma is not None:
+        try:
+            for a in ma.stream_file(str(path), ma.SampleFormat.FLOAT32, nchannels=1, sample_rate=sr, frames_to_read=n):
+                started = True
+                yield np.frombuffer(a, dtype=np.float32)
+            return
+        except Exception:
+            if started:
+                raise
+    if not shutil.which('ffmpeg'):
+        raise RuntimeError('beat detection needs miniaudio or ffmpeg to read this file')
+    p = _subp(['ffmpeg', '-v', 'error', '-i', str(path), '-vn', '-map', '0:a:0', '-ac', '1', '-ar', str(sr), '-f', 'f32le', '-'],
+              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        got = False
+        while True:
+            raw = p.stdout.read(n * 4)
+            if not raw:
+                break
+            got = True
+            yield np.frombuffer(raw[:len(raw) // 4 * 4], dtype=np.float32)
+        if not got:
+            raise RuntimeError('ffmpeg could not decode ' + Path(str(path)).name)
+    finally:
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+        p.kill()
+        p.wait()
+
+def _beat_features(chunks, sr=_BEAT_SR):
+    """one streaming pass, keeps only 1d curves: coarse onset flux (hop 256), spectral level, and a fine flux (hop 32) for timing"""
+    np = _import_numpy()
+    swv = np.lib.stride_tricks.sliding_window_view
+    C_FFT, C_HOP, F_FFT, F_HOP = 1024, 256, 256, 32
+    cwin = np.hanning(C_FFT).astype(np.float32)
+    fwin = np.hanning(F_FFT).astype(np.float32)
+    def band_idx(n_fft, lo, nb):
+        fr = np.arange(n_fft // 2 + 1) * sr / n_fft
+        ix = np.unique(np.searchsorted(fr, np.geomspace(lo, min(sr / 2 - 1, 10000.0), nb + 1)))
+        return ix[ix < len(fr)]
+    cidx, fidx = band_idx(C_FFT, 30.0, 40), band_idx(F_FFT, 40.0, 25)
+    cbuf = fbuf = np.zeros(0, dtype=np.float32)
+    cb, fl, fprev = [], [], None
+    for x in chunks:
+        cbuf = np.concatenate((cbuf, x))
+        m = (len(cbuf) - C_FFT) // C_HOP + 1
+        if m > 0:
+            v = swv(cbuf, C_FFT)[::C_HOP][:m]
+            for s in range(0, m, 2048):
+                cb.append(np.add.reduceat(np.abs(np.fft.rfft(v[s:s + 2048] * cwin, axis=1)), cidx, axis=1).astype(np.float32))
+            cbuf = cbuf[m * C_HOP:]
+        fbuf = np.concatenate((fbuf, x))
+        m = (len(fbuf) - F_FFT) // F_HOP + 1
+        if m > 0:
+            v = swv(fbuf, F_FFT)[::F_HOP][:m]
+            for s in range(0, m, 4096):
+                b = np.add.reduceat(np.abs(np.fft.rfft(v[s:s + 4096] * fwin, axis=1)), fidx, axis=1)
+                L = np.log1p(100.0 * b / max(float(np.percentile(b, 99)), 0.05))
+                prev = L[:1] if fprev is None else fprev
+                fl.append(np.maximum(0.0, np.diff(L, axis=0, prepend=prev)).sum(axis=1).astype(np.float32))
+                fprev = L[-1:]
+            fbuf = fbuf[m * F_HOP:]
+    if not cb or not fl:
+        return None
+    bands = np.concatenate(cb)
+    s = np.log1p(100.0 * bands / (np.percentile(bands, 99) + 1e-9))
+    flux = np.maximum(0.0, np.diff(s, axis=0, prepend=s[:1]))
+    low = flux[:, :max(1, s.shape[1] // 4)].sum(axis=1)
+    o = flux.sum(axis=1)
+    return {'o': o, 'low': low, 'lvl': s.sum(axis=1), 'fl': np.concatenate(fl), 'fps': sr / C_HOP, 'fps_f': sr / F_HOP,
+            'c_fft': C_FFT, 'c_hop': C_HOP, 'f_fft': F_FFT, 'sr': sr}
+
+def _beat_tempo(o, fps, prev=None, lo=55.0, hi=200.0, prior=120.0):
+    np = _import_numpy()
+    n = len(o)
+    f = np.fft.rfft(o - o.mean(), 2 * n)
+    ac = np.fft.irfft(np.abs(f) ** 2)[:n]
+    ac = ac / (ac[0] + 1e-9)
+    maxlag = min(n - 1, int(fps * 60.0 / lo * 4.5))
+    acv = lambda lag: np.interp(lag, np.arange(maxlag + 1), ac[:maxlag + 1])
+    bpms = np.arange(lo, hi, 0.25)
+    T = fps * 60.0 / bpms
+    sc = acv(T) + 0.5 * acv(2 * T) + 0.25 * acv(4 * T) + 0.5 * acv(3 * T)
+    w = sc * np.exp(-0.5 * (np.log2(bpms / prior) / 1.0) ** 2)
+    if prev:
+        w = w * (1.0 + 0.5 * np.exp(-0.5 * ((bpms - prev) / (0.03 * prev)) ** 2))
+    i = int(np.argmax(w))
+    return float(bpms[i]), float(max(acv(T[i]), acv(2 * T[i]), acv(4 * T[i])))
+
+def _beat_dp(o, per, tight=120.0):
+    """ellis style dynamic programming, the period may change along the song"""
+    np = _import_numpy()
+    n = len(o)
+    C = o.astype(np.float64).copy()
+    P = -np.ones(n, dtype=np.int64)
+    cache = {}
+    for t in range(n):
+        p = per[t]
+        k = round(float(p), 2)
+        if k not in cache:
+            lag = np.arange(max(1, int(p / 2)), int(p * 2) + 1)
+            cache[k] = (lag, -tight * np.log(lag / p) ** 2)
+        lag, txw = cache[k]
+        idx = t - lag
+        ok = idx >= 0
+        if not ok.any():
+            continue
+        cand = C[idx[ok]] + txw[ok]
+        j = int(np.argmax(cand))
+        if cand[j] > 0:
+            C[t] = o[t] + cand[j]
+            P[t] = idx[ok][j]
+    tail = max(1, int(per[-1] * 1.5))
+    b = int(n - tail + np.argmax(C[n - tail:]))
+    out = [b]
+    while P[b] >= 0:
+        b = int(P[b])
+        out.append(b)
+    return np.array(out[::-1])
+
+def _beat_refine(feat, times, search=0.045, bias=0.0019, min_rel=0.12):
+    """snap tracked beats to the real attack on the fine flux, beats without a clear onset are interpolated from their neighbours"""
+    np = _import_numpy()
+    fl, fps, nf, sr = feat['fl'], feat['fps_f'], feat['f_fft'], feat['sr']
+    k = max(1, int(0.004 * fps))
+    sm = np.convolve(fl, np.ones(2 * k + 1) / (2 * k + 1), mode='same')
+    thr = min_rel * np.percentile(sm, 99.9)
+    out = np.array(times, dtype=np.float64)
+    ok = np.zeros(len(out), dtype=bool)
+    for n, t in enumerate(times):
+        c = (t - (nf / 2) / sr) * fps
+        lo, hi = max(1, int(c - search * fps)), min(len(sm) - 2, int(c + search * fps))
+        if hi <= lo:
+            continue
+        pen = 1.0 - 0.35 * (np.abs(np.arange(lo, hi + 1) - c) / (search * fps)) ** 2
+        j = int(np.argmax(sm[lo:hi + 1] * pen)) + lo
+        w0, w1 = max(0, j - int(0.3 * fps)), min(len(sm), j + int(0.3 * fps))
+        if sm[j] < thr or sm[j] < 3.0 * np.median(sm[w0:w1]):
+            continue
+        a, b, d = sm[j - 1], sm[j], sm[j + 1]
+        den = a - 2 * b + d
+        frac = 0.5 * (a - d) / den if abs(den) > 1e-9 else 0.0
+        out[n] = (j + float(np.clip(frac, -1, 1))) / fps + (nf / 2) / sr + bias
+        ok[n] = True
+    if ok.any() and not ok.all():
+        v = np.where(ok)[0]
+        miss = np.where(~ok)[0]
+        out[miss] = np.interp(miss, v, out[v])
+        if len(v) >= 2:
+            per = np.median(np.diff(out[v]) / np.diff(v))
+            for n in miss:
+                if n < v[0]:
+                    out[n] = out[v[0]] - per * (v[0] - n)
+                elif n > v[-1]:
+                    out[n] = out[v[-1]] + per * (n - v[-1])
+    return out
+
+def _beat_analyze(path):
+    """beat times in seconds on the file's own timeline, or None when the file has no usable rhythm"""
+    np = _import_numpy()
+    feat = _beat_features(_beat_chunks(path))
+    if not feat or len(feat['o']) < 400:
+        return None
+    o_raw, fps, sr = feat['o'], feat['fps'], feat['sr']
+    o = o_raw / (o_raw.std() + 1e-9)
+    n = len(o)
+    W, H = int(20 * fps), int(10 * fps)
+    starts = list(range(0, max(1, n - W // 2), H))
+    wb, wc, prev = [], [], None
+    for s in starts:
+        e = min(n, s + W)
+        bpm, ac = _beat_tempo(o[s:e] / (o[s:e].std() + 1e-9), fps, prev)
+        prev = bpm
+        rel = float(np.percentile(o_raw[s:e], 99.5) / (feat['lvl'][s:e].mean() + 1e-9))
+        gate = float(np.clip((rel - 0.03) / 0.07, 0, 1))
+        wb.append(bpm)
+        wc.append(gate * min(1.0, ac / 0.25))
+    wb, wc = np.array(wb), np.array(wc)
+    k = np.clip(np.round((np.arange(n) - W / 2) / H).astype(int), 0, len(starts) - 1)
+    fr = _beat_dp(o, fps * 60.0 / wb[k])
+    pf = fps * 60.0 / wb[k[fr]]
+    sup = np.array([o[max(0, int(f - 2 * p)):int(f + 2 * p) + 1].max() for f, p in zip(fr, pf)])
+    fr = fr[(wc[k[fr]] >= 0.35) & (sup >= 1.5)]
+    if len(fr) < 8:
+        return {'bpm': None, 'confidence': float(np.median(wc)), 'beats': []}
+    times = fr * feat['c_hop'] / sr + (feat['c_fft'] / 2) / sr - 0.012
+    beats = _beat_refine(feat, times)
+    beats = beats[np.concatenate(([True], np.diff(beats) > 0.08))]
+    good = wc >= 0.35
+    return {'bpm': float(np.median(wb[good])) if good.any() else None, 'confidence': float(np.median(wc[good])) if good.any() else 0.0,
+            'beats': [round(float(b), 4) for b in beats]}
+
+def _song_beats(fp):
+    import hashlib
+    st = os.stat(fp)
+    key = hashlib.sha1(f'{fp}|{st.st_mtime_ns}|{st.st_size}|{_BEAT_ALGO}'.encode()).hexdigest()[:20]
+    d = ddir() / 'beatcache'
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / f'{key}.json'
+    with _beat_lock:
+        if out.exists() and out.stat().st_size > 0:
+            try:
+                return json.loads(out.read_text('utf-8'))
+            except Exception:
+                pass
+        res = _beat_analyze(fp) or {'bpm': None, 'confidence': 0.0, 'beats': []}
+        res['algo'] = _BEAT_ALGO
+        tmp = out.with_suffix('.tmp')
+        tmp.write_text(json.dumps(res), 'utf-8')
+        tmp.replace(out)
+        return res
+
+@app.route('/api/songs/<sid>/beats')
+def api_song_beats(sid):
+    with db() as c:
+        r = c.execute("SELECT file_path FROM songs WHERE id=?", (sid,)).fetchone()
+    if not r or not r[0] or not os.path.exists(r[0]):
+        return jsonify({'error': 'not found'}), 404
+    try:
+        res = _song_beats(r[0])
+    except ImportError:
+        return jsonify({'error': 'beat detection needs numpy on this device'}), 501
+    except Exception as e:
+        _log_server.warning(f'[beats] {sid} failed: {e}')
+        return jsonify({'error': str(e)}), 500
+    return jsonify(res)
+
 @app.route('/audio-src/<sid>')
 def audio_src(sid):
     with db() as c:
@@ -40141,7 +40384,7 @@ function _seStart(song, info) {
     chs: file ? sibs.map(s => ({t: +s.start, title: s.title || '', prod: '', id: s.id}))
               : (info.chapters || []).map(c => ({t: +c.t, title: c.title || '', prod: ''})),
     chSaved: '', v0: 0, v1: +info.full_duration, raf: 0, arm: null, wf: null,
-    gone: new Set(), replace: null, split: info.split || null,
+    gone: new Set(), replace: null, split: info.split || null, bt: _seBtInit(),
     snap: {queue: S.queue, qi: S.qi, cur: S.cur, af: S._qActiveFrom || 0, pos, playing: S.isPlaying},
   };
   se.chSaved = _seChSig();
@@ -40149,6 +40392,7 @@ function _seStart(song, info) {
   S.queue = [song]; S.qi = 0; S._qActiveFrom = 0;
   renderQueueSidebar();
   _seLoadPeaks();
+  if (se.bt.show || se.bt.snap) _seBtLoad(true);
   _seCmd(async () => {
     if (S.se !== se) return;
     engine.stop(); engine.invalidate(se.sid);
@@ -40233,6 +40477,7 @@ function _seMount() {
     <div class="se-bar">
       ${b('<span id="se-pp">▶</span>', 'togglePlay()', '', 'btn-fill', 'play / pause')}
       <span id="se-time" class="se-time"></span>
+      ${b('beats', "_seBtToggle('show')", 'se-bt-show', 'btn-out', 'show the beat ticks on the waveform')}${b('snap', "_seBtToggle('snap')", 'se-bt-snap', 'btn-out', 'snap edges, chapters and the playhead to the beats')}${b('1 beat', '_seBtSub()', 'se-bt-sub', 'btn-out', 'beat grid resolution')}
       <span style="flex:1"></span>
       ${cut ? b('cut at playhead', '_seCutHere()', '', '', 'split the range under the playhead in two') : b('chapter at playhead', '_seAddCh()')}
       ${b('−', '_seZoom(2)', '', '', 'zoom out')}${b('+', '_seZoom(0.5)', '', '', 'zoom in')}${b('fit', '_seFit()')}
@@ -40244,6 +40489,7 @@ function _seMount() {
   _seBind();
   _sePanel();
   _seFoot();
+  _seBtSync();
   _seLoop();
 }
 
@@ -40347,9 +40593,9 @@ function _seEdit(k, t) {
 function _seCurField(k) { const se = S.se; return k === 'c' ? (se.sel ? se.sel.t : 0) : (se.sel != null ? se.segs[se.sel][k === 'a' ? 0 : 1] : 0); }
 function _seNudge(k, d) { _seEdit(k, _seCurField(k) + d); if (S.isPlaying) _sePlayAt(k === 'b' ? Math.max(0, _seCurField(k) - 3) : _seCurField(k)); }
 function _seSetField(k, v) { const t = _seParse(v); if (t != null) _seEdit(k, t); else _seSyncFields(); }
-function _seToHead(k) { _seEdit(k, _seT()); }
+function _seToHead(k) { _seEdit(k, _seSnapT(_seT(), 0)); }
 function _seCutHere() {
-  const se = S.se, t = _seT();
+  const se = S.se, t = _seSnapT(_seT(), 0);
   const i = se.segs.findIndex(([a, b]) => t > a + 0.05 && t < b - 0.05);
   if (i < 0) { _showSyncToast('put the playhead inside a range, away from its edges'); return; }
   const [a, b] = se.segs[i];
@@ -40376,7 +40622,7 @@ function _seSelCh(i) {
   _sePanel(); _seChList(); se.dirty = true;
 }
 function _seAddCh() {
-  const se = S.se, t = _seT();
+  const se = S.se, t = _seSnapT(_seT(), 0);
   if (se.chs.some(c => Math.abs(c.t - t) < 0.05)) return;
   const c = {t, title: '', prod: ''};
   se.chs.push(c); se.chs.sort((a, b) => a.t - b.t);
@@ -40570,6 +40816,126 @@ function _seZoom(f) {
 }
 function _seFit() { _seView(0, _seAxis()); }
 
+// ── beat grid: optional ticks on the waveform and optional snapping, both from /api/songs/<sid>/beats ──
+function _seBtInit() {
+  const p = DevPrefs.get('se_beats') || {};
+  return {show: !!p.show, snap: !!p.snap, sub: p.sub === 2 || p.sub === 4 ? p.sub : 1, st: 0, d: null, hot: null, gk: '', ga: null, gf: null};
+}
+function _seBtSave() { const b = S.se.bt; DevPrefs.set('se_beats', {show: b.show, snap: b.snap, sub: b.sub}); }
+function _seBtSync() {
+  const bt = S.se && S.se.bt;
+  if (!bt) return;
+  const set = (id, on, txt) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.toggle('btn-fill', on); el.classList.toggle('btn-out', !on);
+    el.textContent = txt;
+  };
+  const busy = bt.st === 1;
+  set('se-bt-show', bt.show, busy && bt.show ? 'beats…' : 'beats');
+  set('se-bt-snap', bt.snap, busy && bt.snap ? 'snap…' : 'snap');
+  set('se-bt-sub', false, bt.sub === 1 ? '1 beat' : bt.sub === 2 ? '½ beat' : '¼ beat');
+  const g = document.getElementById('se-bt-sub');
+  if (g) g.style.display = bt.show || bt.snap ? '' : 'none';
+}
+async function _seBtLoad(quiet) {
+  const se = S.se, bt = se && se.bt;
+  if (!bt || bt.st === 1 || bt.st === 2) return;
+  bt.st = 1; _seBtSync();
+  const r = await _seCall('GET', `/api/songs/${se.sid}/beats`);
+  if (S.se !== se) return;
+  if (r && r.beats && r.beats.length >= 8) { r.beats.sort((a, b) => a - b); bt.d = r; bt.st = 2; bt.gk = ''; }
+  else { bt.st = 3; bt.show = bt.snap = false; if (r && !quiet) _showSyncToast('no clear beat found in this song'); }
+  _seBtSync(); se.dirty = true;
+}
+function _seBtToggle(k) {
+  const se = S.se, bt = se.bt;
+  bt[k] = !bt[k];
+  if (bt.show || bt.snap) _seBtLoad();
+  _seBtSave(); _seBtSync(); se.dirty = true;
+}
+function _seBtSub() {
+  const bt = S.se.bt;
+  bt.sub = bt.sub === 1 ? 2 : bt.sub === 2 ? 4 : 1;
+  _seBtSave(); _seBtSync(); S.se.dirty = true;
+}
+// the grid in the editor's own time: source time in cut / file mode, the applied cut joined together in chapters mode
+function _seBtTimes() {
+  const se = S.se, bt = se.bt;
+  if (bt.st !== 2 || !bt.d) return null;
+  const key = bt.sub + '|' + (se.mode === 'chapters' ? se.saved : '');
+  if (bt.gk === key) return bt.ga;
+  const B = bt.d.beats, n = B.length, sub = bt.sub, t = [], f = [];
+  for (let i = 0; i < n; i++) {
+    t.push(B[i]); f.push(1);
+    if (sub > 1 && i + 1 < n && B[i + 1] - B[i] < 1.9) for (let k = 1; k < sub; k++) { t.push(B[i] + (B[i + 1] - B[i]) * k / sub); f.push(0); }
+  }
+  let ot = t, of = f;
+  if (se.mode === 'chapters') {
+    ot = []; of = [];
+    let acc = 0, j = 0;
+    for (const [a, b] of _seSaved()) {
+      while (j < t.length && t[j] < a) j++;
+      for (; j < t.length && t[j] < b; j++) { ot.push(acc + t[j] - a); of.push(f[j]); }
+      acc += b - a;
+    }
+  }
+  bt.gk = key; bt.ga = Float64Array.from(ot); bt.gf = Uint8Array.from(of);
+  return bt.ga;
+}
+function _seBtNear(t, tol) {
+  const g = _seBtTimes();
+  if (!g || !g.length) return null;
+  let lo = 0, hi = g.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (g[m] < t) lo = m + 1; else hi = m; }
+  const da = lo > 0 ? t - g[lo - 1] : Infinity, db = lo < g.length ? g[lo] - t : Infinity;
+  if (Math.min(da, db) > tol) return null;
+  return da <= db ? g[lo - 1] : g[lo];
+}
+// px is the pointer radius for drags and clicks, 0 means the playhead (a fixed 150ms)
+function _seSnapT(t, px) {
+  const se = S.se;
+  if (se && se.bt) se.bt.hot = null;
+  if (!se || !se.bt.snap || se.bt.st !== 2) return t;
+  const w = (document.getElementById('se-cv') || {}).clientWidth;
+  const s = _seBtNear(t, px && w ? px / w * (se.v1 - se.v0) : 0.15);
+  if (s == null) return t;
+  if (px) { se.bt.hot = s; se.dirty = true; }
+  return s;
+}
+function _seBtDraw(g, w, h, X, col) {
+  const se = S.se, bt = se.bt, ts = _seBtTimes(), fl = bt.gf;
+  if (!ts || !ts.length) return;
+  const pad = (se.v1 - se.v0) * 0.05, a = se.v0 - pad, z = se.v1 + pad;
+  let lo = 0, hi = ts.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (ts[m] < a) lo = m + 1; else hi = m; }
+  const vis = [];
+  for (let i = lo; i < ts.length && ts[i] <= z; i++) if (fl[i]) vis.push(ts[i]);
+  if (vis.length < 2) return;
+  const iv = vis.slice(1).map((v, i) => v - vis[i]).sort((p, q) => p - q), med = iv[iv.length >> 1];
+  const ppb = med / (se.v1 - se.v0) * w;
+  if (ppb < 3) return;
+  const subs = ppb / bt.sub >= 6;
+  g.lineWidth = 1; g.strokeStyle = col('--color-tertiary', '#fb8');
+  for (let i = lo; i < ts.length && ts[i] <= z; i++) {
+    if (!fl[i] && !subs) continue;
+    const x = Math.round(X(ts[i])) + 0.5;
+    g.globalAlpha = fl[i] ? 0.6 : 0.28;
+    g.beginPath(); g.moveTo(x, fl[i] ? 0 : h * 0.3); g.lineTo(x, fl[i] ? h : h * 0.7); g.stroke();
+  }
+  g.globalAlpha = 1;
+  if (bt.hot != null) {
+    const x = Math.round(X(bt.hot)) + 0.5;
+    g.strokeStyle = col('--color-primary', '#8af'); g.lineWidth = 2;
+    g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
+  }
+  if (vis.length >= 4 && med > 0.2) {
+    g.fillStyle = col('--color-on-surface-variant', '#aaa'); g.font = '11px sans-serif'; g.textAlign = 'right';
+    g.fillText('~' + Math.round(60 / med) + ' bpm', w - 8, h - 8);
+    g.textAlign = 'left';
+  }
+}
+
 function _seBoxes() {
   // what is drawn and draggable: kept ranges in cut mode, chapter spans in chapters mode
   const se = S.se;
@@ -40660,6 +41026,7 @@ function _seDraw() {
       g.save(); g.beginPath(); g.rect(x0 + 6, 0, x1 - x0 - 12, h); g.clip(); g.fillText(t, x0 + 8, pad + 14); g.restore();
     }
   });
+  if (se.bt.show) _seBtDraw(g, w, h, X, col);
   const ph = _seT();
   if (ph >= se.v0 && ph <= se.v1) {
     const xh = Math.round(X(ph)) + 0.5;
@@ -40719,8 +41086,9 @@ function _seBind() {
       if (Math.abs(ev.clientX - st.x) > 3) st.moved = true;
       if (!st.moved) return;
       if (hit) {
-        if (se.mode === 'cut') _seSetEdge(hit.bx.key, hit.side, tAt(ev));
-        else _seSetCh(hit.bx.key, tAt(ev));
+        const tt = _seSnapT(tAt(ev), 12);
+        if (se.mode === 'cut') _seSetEdge(hit.bx.key, hit.side, tt);
+        else _seSetCh(hit.bx.key, tt);
         _seSyncFields();
       } else {
         const dt = (ev.clientX - st.x) / r.width * (st.v1 - st.v0);
@@ -40730,12 +41098,12 @@ function _seBind() {
     };
     const up = ev => {
       c.removeEventListener('pointermove', mv); c.removeEventListener('pointerup', up); c.removeEventListener('pointercancel', up);
-      se.drag = false;
+      se.drag = false; se.bt.hot = null;
       if (!st.moved && !hit) {
         const t = tAt(ev);
         const k = _seBoxes().find(b => t >= b.a && t < b.b);
         if (k && k.key !== se.sel) { se.sel = k.key; _sePanel(); if (se.mode !== 'cut') _seChList(); }
-        _seSeek(t);
+        _seSeek(_seSnapT(t, 10));
       }
       if (st.moved && hit && se.mode !== 'cut') _seChList();
       se.dirty = true;
