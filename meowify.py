@@ -27103,7 +27103,8 @@ function _libTabPick(tab) {
   };
   document.addEventListener('touchstart', e => {
     on = !!(e.target.closest && e.target.closest('#lib-content')) && isMobile() && S.view === 'library'
-      && !S.selectMode && e.touches.length === 1 && !hscroll(e.target);
+      && !S.selectMode && e.touches.length === 1 && !hscroll(e.target)
+      && e.touches[0].clientX > 28 && e.touches[0].clientX < innerWidth - 28;
     if (!on) return;
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = performance.now();
   }, { passive: true });
