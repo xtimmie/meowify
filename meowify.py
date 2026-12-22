@@ -48204,6 +48204,7 @@ def _nm_u32():
         u.GetWindowThreadProcessId.argtypes = [V, ctypes.POINTER(w.DWORD)]
         u.GetWindowTextLengthW.argtypes = [V]
         u.GetWindowTextW.argtypes = [V, w.LPWSTR, ctypes.c_int]
+        u.GetWindow.argtypes = [V, ctypes.c_uint]; u.GetWindow.restype = V
         _NM_U32[0] = u
     return _NM_U32[0]
 
@@ -49092,6 +49093,7 @@ def _wg_api():
         u.ReleaseCapture.argtypes = []
         u.LoadCursorW.argtypes = [V, V]; u.LoadCursorW.restype = V
         u.WindowFromPoint.argtypes = [w.POINT]; u.WindowFromPoint.restype = V
+        u.MsgWaitForMultipleObjects.argtypes = [w.DWORD, V, w.BOOL, w.DWORD, w.DWORD]; u.MsgWaitForMultipleObjects.restype = w.DWORD
         u.GetClassNameW.argtypes = [V, w.LPWSTR, ctypes.c_int]
         g.CreateCompatibleDC.argtypes = [V]; g.CreateCompatibleDC.restype = V
         g.CreateDIBSection.argtypes = [V, ctypes.POINTER(BIH), ctypes.c_uint, ctypes.POINTER(V), V, w.DWORD]; g.CreateDIBSection.restype = V
@@ -49506,7 +49508,8 @@ class _NmWidget:
         if now >= self.nx_raise:
             self.nx_raise = now + 0.1
             # keep us above the taskbar's own layers, otherwise they swallow the clicks
-            u.SetWindowPos(h, 0 if self.mode == 'embed' else -1, 0, 0, 0, 0, 0x0013)   # NOMOVE | NOSIZE | NOACTIVATE
+            if u.GetWindow(h, 3):   # GW_HWNDPREV, only touch z order when something is actually above us
+                u.SetWindowPos(h, 0 if self.mode == 'embed' else -1, 0, 0, 0, 0, 0x0013)   # NOMOVE | NOSIZE | NOACTIVATE
         if self.dirty and self.sp:
             self.dirty = False
             img, self.btn = _wg_render(self.sp, W, self.hover, self.press)
@@ -49540,7 +49543,7 @@ class _NmWidget:
                 except Exception as e:
                     if now - self.err_t > 5:
                         self.err_t = now; self._fail(f'widget: {e}')
-                time.sleep(0.016)
+                u.MsgWaitForMultipleObjects(0, None, False, 16, 0x04FF)   # wake right away for sent / posted messages
         finally:
             try: u.DestroyWindow(self.h)
             except Exception: pass
