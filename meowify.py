@@ -27136,8 +27136,13 @@ function renderLibrary(){
     const _html = `<div class="subnav" id="lib-subnav" data-tab="${tab}" style="display:none"></div><div id="lib-content"></div>`;
     // keep the tab bar in the dom so its indicator can slide
     const _bar = !_beta && document.getElementById('lib-tabs');
-    if (_bar) { while (_bar.nextSibling) _bar.nextSibling.remove(); _bar.insertAdjacentHTML('afterend', _html); }
-    else vc.innerHTML = (_beta ? '' : _libTabsHtml()) + _html;
+    if (_bar) {
+      for (let _n = _bar.nextSibling, _nx; _n; _n = _nx) { _nx = _n.nextSibling; if (!(_n.classList && _n.classList.contains('nav-ghost'))) _n.remove(); }
+      _bar.insertAdjacentHTML('afterend', _html);
+    } else {
+      Array.from(vc.childNodes).forEach(_n => { if (!(_n.classList && _n.classList.contains('nav-ghost'))) _n.remove(); });
+      vc.insertAdjacentHTML('afterbegin', (_beta ? '' : _libTabsHtml()) + _html);
+    }
   }
   const _sn = document.getElementById('lib-subnav');
   if (_sn) _sn.dataset.sort = _showSort ? '1' : '0';
