@@ -18303,6 +18303,7 @@ svg {overflow: visible}
 #topbar-back-wrap.on{width:auto;margin-right:calc(var(--tb-gap) * var(--back-trim) * -1);visibility:visible}
 #topbar-back-btn{will-change:transform}
 #vc-wrap.nav-animating{position:relative;isolation:isolate}
+#vc.nav-animating{position:relative;isolation:isolate;overflow-x:hidden}
 .nav-ghost{position:absolute!important;box-sizing:border-box;margin:0;pointer-events:none;z-index:-1;will-change:transform}
 .nav-ghost.nav-above{z-index:2}
 .sk-line,.sk-box{background:linear-gradient(90deg,var(--color-surface-container-high) 25%,var(--color-surface-container-highest,var(--color-surface-container)) 50%,var(--color-surface-container-high) 75%);background-size:200% 100%;animation:sk-sh 1.3s linear infinite;border-radius:6px;color:transparent!important;max-width:100%;user-select:none}
@@ -27087,11 +27088,35 @@ function _libTabsSync(tab) {
 
 function _libTabPick(tab) {
   if (S.libTab === tab) return;
+  const _o = ['home', 'songs', 'albums', 'artists'];
+  const _dir = _o.indexOf(tab) >= _o.indexOf(S.libTab) ? 1 : -1;
   S.libTab = tab;
   NAV.libTab(tab);
-  renderLibrary();
-  document.getElementById('vc').scrollTop = 0;
+  NAV.slide('lib-content', _dir, () => { renderLibrary(); document.getElementById('vc').scrollTop = 0; });
 }
+(function () {
+  let sx = 0, sy = 0, st = 0, on = false;
+  const hscroll = el => {
+    for (; el && el.id !== 'lib-content'; el = el.parentElement)
+      if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+    return false;
+  };
+  document.addEventListener('touchstart', e => {
+    on = !!(e.target.closest && e.target.closest('#lib-content')) && isMobile() && S.view === 'library'
+      && !S.selectMode && e.touches.length === 1 && !hscroll(e.target);
+    if (!on) return;
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; st = performance.now();
+  }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (!on) return;
+    on = false;
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy, dt = performance.now() - st;
+    if (Math.abs(dx) < 60 && !(Math.abs(dx) > 35 && dt < 220)) return;
+    if (Math.abs(dx) < Math.abs(dy) * 1.8) return;
+    const o = ['songs', 'albums', 'artists'], n = o[o.indexOf(S.libTab) + (dx < 0 ? 1 : -1)];
+    if (n) _libTabPick(n);
+  }, { passive: true });
+})();
 
 function renderLibrary(){
   _barHeightCache = null; _barHeightCacheDirty = true;
@@ -36445,16 +36470,16 @@ const NAV = (() => {
     Promise.all(anims.map(a => a.finished)).then(() => { if (run === mine) endRun(); }).catch(() => {});
   }
 
-  function swap(kind, fn) {
+  function swap(kind, fn, id = 'vc') {
     if (rendering) { fn(); return; }
     endRun();
-    const vc = $('vc');
+    const vc = $(id);
     if (!kind || !vc || !animOn()) {
       rendering = true;
       try { fn(); } finally { rendering = false; }
       return;
     }
-    const wrap = vc.parentElement, scroll = vc.scrollTop;
+    const wrap = vc.parentElement, scroll = vc.scrollTop, ws = id === 'vc' ? 0 : vc.parentElement.scrollTop;
     wrap.classList.add('nav-animating');
     const ghost = ghostOf(vc);
     wrap.appendChild(ghost);
@@ -36465,7 +36490,13 @@ const NAV = (() => {
     try { fn(); }
     catch (err) { ghost.remove(); wrap.classList.remove('nav-animating'); throw err; }
     finally { rendering = false; }
-    play(kind, vc, ghost, wrap);
+    const nvc = id === 'vc' ? vc : ($(id) || vc);
+    if (id !== 'vc') {
+      ghost.style.paddingTop = getComputedStyle(nvc).paddingTop;
+      const dy = ws - wrap.scrollTop;
+      if (dy) ghost.style.top = (parseFloat(ghost.style.top) - dy) + 'px';
+    }
+    play(kind, nvc, ghost, wrap);
   }
 
   // ── rendering a stack entry ──
@@ -36738,6 +36769,7 @@ const NAV = (() => {
     settingsPick,
     settingsHtml,
     refresh: () => { endRun(); syncChrome(); },
+    slide: (id, dir, fn) => swap({ type: 'tab', dir }, fn, id),
     noteTitle: (view, id, title) => {
       if (!title) return;
       titleCache[view + '|' + id] = title;
