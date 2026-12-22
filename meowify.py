@@ -18304,6 +18304,7 @@ svg {overflow: visible}
 #topbar-back-btn{will-change:transform}
 #vc-wrap.nav-animating{position:relative;isolation:isolate}
 #vc.nav-animating{position:relative;isolation:isolate;overflow-x:hidden}
+#lib-tabs .tabs{--tab-snap:5rem}
 .nav-ghost{position:absolute!important;box-sizing:border-box;margin:0;pointer-events:none;z-index:-1;will-change:transform}
 .nav-ghost.nav-above{z-index:2}
 .sk-line,.sk-box{background:linear-gradient(90deg,var(--color-surface-container-high) 25%,var(--color-surface-container-highest,var(--color-surface-container)) 50%,var(--color-surface-container-high) 75%);background-size:200% 100%;animation:sk-sh 1.3s linear infinite;border-radius:6px;color:transparent!important;max-width:100%;user-select:none}
